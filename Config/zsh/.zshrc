@@ -105,7 +105,7 @@ _deferred_init() {
     alias ls='eza --tree --level=2 --icons --group-directories-first'
     alias as='fastfetch'
     alias cd='z'
-    alias gits='/home/ham/.config/hypr/scripts/gitsync.sh'
+    alias gits="$HOME/.config/hypr/scripts/gitsync.sh"
     alias q='exit'
     alias x='cmatrix -u 6'
 
