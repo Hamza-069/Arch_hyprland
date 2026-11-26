@@ -68,7 +68,9 @@ for key in "${!THEMES[@]}"; do
     hyprctl hyprpaper unload all 2>/dev/null || true
     hyprctl hyprpaper preload "$wallpaper" 2>/dev/null || true
     hyprctl hyprpaper wallpaper "eDP-1,$wallpaper" 2>/dev/null || true
-    sed -i "s|path = .*|path = $wallpaper|" "$HOME/.config/hypr/hyprpaper.conf"
+    # Write a portable "~/..." path so the dotfiles repo never captures the username.
+    conf_path="${wallpaper/#$HOME/\~}"
+    sed -i "s|path = .*|path = $conf_path|" "$HOME/.config/hypr/hyprpaper.conf"
   fi
 
   pkill waybar 2>/dev/null || true

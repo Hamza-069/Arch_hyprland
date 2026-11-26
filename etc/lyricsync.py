@@ -2,8 +2,9 @@
 """lyricsync — CLI lyrics synchronization tool.
 
 Fetches synchronized lyrics from LRCLIB and LRCMux (lrcmux.dev),
-transliterates Gurmukhi/Devanagari to casual Latin, and displays
-them in sync with the currently playing song.
+transliterates Gurmukhi/Devanagari to casual Latin (optionally to
+Hinglish via Groq's free AI API with --ai), and displays them in sync
+with the currently playing song.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import collections
 import curses
 import difflib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -44,6 +46,7 @@ class SyncedLyrics:
     source: str
     lines: list[LyricLine] = field(default_factory=list)
     synced: bool = True
+    ai_used: bool = False  # at least one line came from the AI pass
 
     @property
     def last_line_ms(self) -> int:
@@ -556,18 +559,181 @@ def transliterate(text: str, force_mode: str | None = None) -> tuple[str, str]:
     return text, "none"
 
 
+# ──────────────────────────── AI transliteration ─────────────────────
+# Optional: Groq's OpenAI-compatible API (free tier, keys start "gsk_").
+# The key comes from the environment (GROQ_API_KEY), never from the source.
+# The AI output is Hinglish; the rule-based transliterator above is the
+# fallback for any line the AI call fails on.
+
+_AI_URL = "https://api.groq.com/openai/v1/chat/completions"
+# Groq retired llama-3.3-70b-versatile for free/developer tiers on
+# 2026-08-16 (HTTP 404 model_not_found); gpt-oss-120b is its documented
+# replacement.
+_AI_DEFAULT_MODEL = "openai/gpt-oss-120b"
+_AI_BATCH = 40  # lines per request; keeps us well inside free-tier limits
+
+_AI_SYSTEM = (
+    "You convert song lyrics written in Devanagari (Hindi) or Gurmukhi "
+    "(Punjabi) into Hinglish: Hindi/Punjabi written in casual Roman "
+    "script, the way people type lyrics on WhatsApp or Instagram.\n"
+    "Rules:\n"
+    "- Do NOT translate. Keep the original words and meaning.\n"
+    "- Use common Hinglish spellings, not scholarly romanization: "
+    "'mujhe', 'tujhe', 'tera', 'nahi', 'hai', 'kya', 'main', 'tum', "
+    "'dil', 'pyaar', 'zindagi', 'ishq', 'kyun'.\n"
+    "- Plain ASCII only: no diacritics, no macrons, no dots under letters.\n"
+    "- English loanwords written in Indic script (e.g. लव, पार्टी, "
+    "ਗਰਲ) must be spelled as normal English ('love', 'party', 'girl').\n"
+    "- Text already in Latin script stays exactly as it is.\n"
+    "- Punjabi gets the same treatment: 'tainu', 'menu', 'kudi', "
+    "'ni', 'vi', 'haan'.\n"
+    "- Keep punctuation and line breaks as in the input; drop danda "
+    "(।, ॥).\n"
+    "Examples:\n"
+    "  तेरे बिना जिया जाए ना -> tere bina jiya jaye na\n"
+    "  मुझे लव है तुझसे -> mujhe love hai tujhse\n"
+    "  ਤੈਨੂੰ ਵੇਖ ਕੇ ਦਿਲ ਧੜਕੇ -> tainu vekh ke dil dhadke\n"
+    "Reply with ONLY a JSON object of the form {\"lines\": [...]} "
+    "containing exactly as many strings as the input, in the same order."
+)
+
+
+@dataclass
+class _AIConfig:
+    enabled: bool = False
+    key: str = ""
+    model: str = _AI_DEFAULT_MODEL
+    warned: bool = False
+
+
+_AI = _AIConfig()
+
+
+def _has_indic(text: str) -> bool:
+    return detect_script(text) != "latin"
+
+
+def _ai_request(texts: list[str], timeout: float = 30.0,
+                retries: int = 1) -> list[str] | None:
+    """Send one batch; return the transliterated lines or None on failure."""
+    payload: dict = {
+        "model": _AI.model,
+        "temperature": 0,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": _AI_SYSTEM},
+            {"role": "user",
+             "content": json.dumps({"lines": texts}, ensure_ascii=False)},
+        ],
+    }
+    if _AI.model.startswith("openai/gpt-oss"):
+        # gpt-oss thinks before answering. Without a low reasoning budget it
+        # can spend the whole default completion allowance on reasoning and
+        # return empty content, which Groq rejects as invalid JSON.
+        payload["reasoning_effort"] = "low"
+        payload["max_completion_tokens"] = 4096
+    body = json.dumps(payload).encode()
+    req = urllib.request.Request(
+        _AI_URL, data=body, method="POST",
+        headers={
+            "Authorization": f"Bearer {_AI.key}",
+            "Content-Type": "application/json",
+            "User-Agent": _USER_AGENT,
+        })
+    for attempt in range(1 + retries):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode())
+            content = payload["choices"][0]["message"]["content"]
+            out = json.loads(content).get("lines")
+            if (isinstance(out, list) and len(out) == len(texts)
+                    and all(isinstance(s, str) for s in out)):
+                return out
+            return None  # wrong shape/length: don't retry
+        except urllib.error.HTTPError as exc:
+            if (exc.code == 429 or 500 <= exc.code < 600) \
+                    and attempt < retries:
+                time.sleep(1.0 * (attempt + 1))
+                continue
+            if not _AI.warned:
+                _AI.warned = True
+                detail = ""
+                try:
+                    err = json.loads(exc.read().decode()).get("error", {})
+                    detail = str(err.get("message") or err.get("code") or "")
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError,
+                        AttributeError):
+                    pass
+                if detail:
+                    detail = f": {detail[:160].rstrip('. ')}"
+                else:
+                    detail = f" (model {_AI.model})"
+                _warn(f"[ai] HTTP {exc.code}{detail}; using rule-based "
+                      "transliteration")
+            return None
+        except (urllib.error.URLError, OSError, KeyError, IndexError,
+                TypeError, AttributeError, UnicodeDecodeError,
+                json.JSONDecodeError):
+            if attempt < retries:
+                time.sleep(0.5)
+                continue
+            if not _AI.warned:
+                _AI.warned = True
+                _warn("[ai] request failed; using rule-based "
+                      "transliteration")
+            return None
+    return None
+
+
+def ai_transliterate_lines(lines: list[LyricLine]) -> bool:
+    """Overwrite line.text in place with AI output where it is usable.
+
+    `lines` must hold the ORIGINAL (non-transliterated) text. Lines the
+    AI fails on, or returns with Indic characters still in them, are left
+    untouched so the caller can restore its fallback. Returns True when at
+    least one line was replaced.
+    """
+    changed = False
+    targets = [l for l in lines if _has_indic(l.text)]
+    for i in range(0, len(targets), _AI_BATCH):
+        chunk = targets[i:i + _AI_BATCH]
+        result = _ai_request([l.text for l in chunk])
+        if result is None:
+            continue
+        for line, new in zip(chunk, result):
+            new = re.sub(r"\s+", " ", new).strip()
+            if new and not _has_indic(new):
+                line.text = new
+                changed = True
+    return changed
+
+
 def transliterate_lyrics(lyrics: SyncedLyrics,
                          force_mode: str | None = None) -> tuple[SyncedLyrics, str]:
     """Transliterate all lines, return (lyrics, mode)."""
     modes: set[str] = set()
+    originals = [line.text for line in lyrics.lines]
     for line in lyrics.lines:
         translit, mode = transliterate(line.text, force_mode)
         line.text = translit
         if mode != "none":
             modes.add(mode)
+    if modes and _AI.enabled:
+        # Give the model the original script, but keep the rule-based
+        # text as the fallback for any line the AI doesn't improve.
+        fallback = [line.text for line in lyrics.lines]
+        for line, orig in zip(lyrics.lines, originals):
+            line.text = orig
+        if ai_transliterate_lines(lyrics.lines):
+            lyrics.ai_used = True
+        for line, orig, fb in zip(lyrics.lines, originals, fallback):
+            if line.text == orig and _has_indic(orig):
+                line.text = fb  # AI skipped this line: use rule-based
     mode_str = modes.pop() if len(modes) == 1 else (
         "/".join(sorted(modes)) if modes else "none"
     )
+    if lyrics.ai_used and mode_str != "none":
+        mode_str += "+ai"
     return lyrics, mode_str
 
 
@@ -1760,9 +1926,12 @@ def output_tui(lyrics: SyncedLyrics | None, player: Player,
                          h: int, w: int, unsynced: bool = False) -> None:
             if lyrics is None or h < 1 or w < 1:
                 return
-            footer = f" source:{lyrics.source} "
+            footer = f" Source:{lyrics.source}"
+            if lyrics.ai_used:
+                footer += " (AI)"
             if unsynced:
                 footer += " unsynced"
+            footer += " "
             x = max(0, w - len(footer) - 1)
             try:
                 stdscr.addstr(h - 1, x, footer[: max(0, w - 1 - x)],
@@ -2097,6 +2266,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--transliterate", type=_transliterate_mode, default=None,
                    choices=["hindi", "punjabi"],
                    help="Force transliteration mode: hindi or punjabi")
+    p.add_argument("--ai", action="store_true",
+                   help="Use Groq AI for Hinglish transliteration (needs "
+                        "GROQ_API_KEY); falls back to the built-in rules")
+    p.add_argument("--ai-model", type=str, default=_AI_DEFAULT_MODEL,
+                   help=f"Groq model (default: {_AI_DEFAULT_MODEL})")
     p.add_argument("--artist", type=str, default=None,
                    help="Artist name (for manual lookup)")
     p.add_argument("--title", type=str, default=None,
@@ -2120,6 +2294,16 @@ def resolve_providers(name: str | None) -> list[LyricsProvider]:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.ai:
+        key = os.environ.get("GROQ_API_KEY", "").strip()
+        if not key:
+            print("--ai needs the GROQ_API_KEY environment variable "
+                  "(a gsk_... key from console.groq.com)", file=sys.stderr)
+            return 1
+        _AI.enabled = True
+        _AI.key = key
+        _AI.model = args.ai_model
 
     if args.notify and not _NOTIFY_CMD:
         print("notify-send is not installed; cannot show notifications",
@@ -2208,4 +2392,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        # Ctrl-C is a normal way to quit live modes; don't dump a traceback
+        # if it lands during startup work such as the initial AI pass.
+        sys.exit(130)

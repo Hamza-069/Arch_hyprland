@@ -57,6 +57,8 @@ for mon in "${monitors[@]}"; do
   hyprctl hyprpaper wallpaper "$mon,$path" 2>/dev/null || true
 done
 
-sed -i "s|path = .*|path = $path|" "$HYPRPAPER_CONF"
+# Write a portable "~/..." path so the dotfiles repo never captures the username.
+conf_path="${path/#$HOME/\~}"
+sed -i "s|path = .*|path = $conf_path|" "$HYPRPAPER_CONF"
 
 notify-send -i "$path" "Wallpaper" "${selected%.*}"
