@@ -69,16 +69,28 @@ This script:
 ### 4. Deploy the configs (recommended)
 
 ```bash
-./setup.sh --dry-run   # preview what will be copied
-./setup.sh             # deploy
+./setup.sh --list   # list configs and their status
+./setup.sh          # pick configs from the checklist and deploy
 ```
 
-`setup.sh` copies each directory from `Config/` into `~/.config/`, backs up any existing config to `~/.config-backup/<timestamp>/`, and reloads Hyprland when `hyprctl` is available. A log is written to `/tmp/arch_hyprland_setup.log`.
+`setup.sh` opens an interactive checklist of every directory in `Config/`. Selected configs are copied into `~/.config/`, any existing config is backed up to `~/.config-backup/<timestamp>/`, and Hyprland is reloaded when the `hypr` config is selected and `hyprctl` is available. A log is written to `/tmp/arch_hyprland_setup.log`.
+
+Checklist controls:
+
+```text
+up/down, k/j    Move
+space / enter   Toggle selection (or activate Confirm all)
+a / n           Select all / none
+q / esc         Quit without changes
+```
+
+Select the **Confirm all** button at the bottom of the list to deploy the checked configs.
 
 Supported options:
 
 ```text
---dry-run    Show what would be done without copying anything
+--all        Deploy every config without the checklist
+--list       List configs and their status, then exit
 -h, --help   Show help
 ```
 
