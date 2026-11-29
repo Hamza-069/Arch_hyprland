@@ -37,11 +37,16 @@ hl.config({
 
 		blur = {
 			enabled = true,
-			size = 5,
+			size = 8,
 			passes = 3,
-			noise = 0.01,
-			brightness = 0.8,
+			noise = 0.02,
+			brightness = 1.0, -- 0.8 was darkening the backdrop
+			contrast = 1.0, -- default 0.89 flattens it slightly
+			vibrancy = 0.25, -- richer frosted-glass color
+			vibrancy_darkness = 0.25,
+			ignore_opacity = true, -- blur stays strong behind transparent windows
 			popups = true,
+			new_optimizations = true,
 		},
 	},
 

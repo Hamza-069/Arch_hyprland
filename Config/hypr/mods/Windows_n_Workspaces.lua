@@ -120,3 +120,32 @@ hl.window_rule({
 	move = "20 monitor_h-120",
 	float = true,
 })
+
+hl.window_rule({
+	name = "kando",
+	match = {
+		class = "menu.kando.Kando",
+		title = "Kando Menu",
+	},
+	no_blur = true,
+	opaque = true,
+	move = { 0, 0 },
+	rounding = 0,
+	size = { "100%", "100%" },
+	border_size = 0,
+	no_anim = true,
+	float = true,
+	pin = true,
+})
+
+hl.layer_rule({
+	match = { namespace = "swaync-control-center" },
+	blur = true,
+	ignore_alpha = 0.5,
+})
+
+hl.layer_rule({
+	match = { namespace = "swaync-notification-window" },
+	blur = true,
+	ignore_alpha = 0.5,
+})

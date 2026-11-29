@@ -163,3 +163,4 @@ hl.bind(
 	hl.dsp.exec_cmd("brightnessctl set 1%-"),
 	{ locked = true, repeating = true }
 )
+hl.bind("CTRL + Space", hl.dsp.global("menu.kando.Kando:example-menu"))
