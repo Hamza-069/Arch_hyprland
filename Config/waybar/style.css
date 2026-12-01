@@ -1,10 +1,10 @@
-@import "Colors/gruvbox.css";
+@import "Colors/bw.css";
 
 * {
   font-family: JetbrainsMono Nerd Font Propo;
   font-size: 10px;
   min-height: 0;
-  border-radius: 0px;
+  border-radius: 3px;
   margin: 0px 1px;
 }
 
@@ -25,14 +25,14 @@ button {
 
 #workspaces,
 #window {
-  border-radius: 0px;
+  border-radius: 3px;
   background: @bg;
   margin: 1px 0px;
 
 }
 
 #workspaces button {
-  border-radius: 0px;
+  border-radius: 3px;
   color: @ws_text;
   padding: 0.1rem 0.2rem;
   transition: all 150ms ease;
@@ -63,7 +63,7 @@ button {
 #custom-power,
 #tray {
   background: @bg;
-  border-radius: 0px;
+  border-radius: 3px;
   padding: 0rem 0.3rem;
   color: @module_text;
   margin: 1px;

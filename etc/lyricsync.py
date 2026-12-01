@@ -3,7 +3,7 @@
 
 Fetches synchronized lyrics from LRCLIB and LRCMux (lrcmux.dev),
 transliterates Gurmukhi/Devanagari to casual Latin (optionally to
-Hinglish via Groq's free AI API with --ai), and displays them in sync
+Hinglish via an AI API with --ai), and displays them in sync
 with the currently playing song.
 """
 
@@ -14,10 +14,12 @@ import bisect
 import collections
 import curses
 import difflib
+import hashlib
 import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import textwrap
@@ -47,6 +49,8 @@ class SyncedLyrics:
     lines: list[LyricLine] = field(default_factory=list)
     synced: bool = True
     ai_used: bool = False  # at least one line came from the AI pass
+    ai_model: str = ""
+    ai_cached: bool = False
 
     @property
     def last_line_ms(self) -> int:
@@ -227,10 +231,35 @@ def _cons_has_matra(text: str, pos: int, n: int,
 
 
 def _final_aa(text: str, pos: int, n: int) -> bool:
-    """True if the aa matra at pos is word-final."""
+    """True if the aa matra at pos is word-final.
+
+    A trailing nasal (हाँ, मान) is treated as starting a fuller final
+    syllable of its own, so aa stays long there (haan, maan) rather than
+    shortening to a single "a"."""
     j = pos + 1
     while j < n and text[j] in _FORMAT_CHARS:
         j += 1
+    return j >= n or text[j] in _WORD_BREAK or text[j].isspace()
+
+
+def _final_ee(text: str, pos: int, n: int,
+              base: int, kinds: list[int]) -> bool:
+    """True if the ee matra/vowel at pos is the last syllable sound in its
+    word. Unlike _final_aa, a trailing nasal or visarga sign (ं/ँ/ਂ/ੰ/ः)
+    still counts as part of the same final sound rather than a new
+    syllable, so नहीं is still treated as ending in "i" (nahi/nahin, not
+    nahee/naheen) the way people actually type it."""
+    j = pos + 1
+    while j < n:
+        ch = text[j]
+        if ch in _FORMAT_CHARS:
+            j += 1
+            continue
+        idx = ord(ch) - base
+        if 0 <= idx < _SCRIPT_SIZE and kinds[idx] in (_NASAL, _SIGN):
+            j += 1
+            continue
+        break
     return j >= n or text[j] in _WORD_BREAK or text[j].isspace()
 
 
@@ -335,8 +364,14 @@ def transliterate_indic(text: str, script: _Script) -> str:
                 else:
                     # Word-final explicit aa shortens to "a" (का → ka);
                     # medial aa stays long (किताब → kitaab, हाँ → haan).
+                    # Word-final ee likewise shortens to "i", matching
+                    # everyday Hinglish spelling (भी → bhi, कुड़ी → kudi,
+                    # नहीं → nahi) instead of the rarely-typed "bhee" /
+                    # "kudee" / "nahee". Medial ee is left long.
                     if mval == "aa" and _final_aa(text, i, n):
                         out.append("a")
+                    elif mval == "ee" and _final_ee(text, i, n, base, kinds):
+                        out.append("i")
                     else:
                         out.append(mval)
                     i += 1
@@ -371,7 +406,11 @@ def transliterate_indic(text: str, script: _Script) -> str:
             continue
 
         if kind == _VOWEL:
-            out.append(val)
+            # Word-final standalone ई shortens to "i" (see note above).
+            if val == "ee" and _final_ee(text, i, n, base, kinds):
+                out.append("i")
+            else:
+                out.append(val)
             seen_vowel = True
             i += 1
             continue
@@ -384,6 +423,8 @@ def transliterate_indic(text: str, script: _Script) -> str:
             else:
                 if val == "aa" and _final_aa(text, i, n):
                     out.append("a")
+                elif val == "ee" and _final_ee(text, i, n, base, kinds):
+                    out.append("i")
                 else:
                     out.append(val)
                 i += 1
@@ -541,135 +582,548 @@ def detect_script(text: str) -> str:
 
 
 def transliterate(text: str, force_mode: str | None = None) -> tuple[str, str]:
-    """Returns (transliterated_text, mode_name)."""
+    """Returns (transliterated_text, mode_name).
+
+    Local (built-in) transliteration writes Hindi/Punjabi into casual Latin,
+    i.e. Hinglish-style spelling (e.g. 'mujhe lav hai', 'tainoon vekh ke dil dharke').
+    Use ``force_mode="hindi"`` / ``"punjabi"`` to pick the style.
+    """
     if force_mode == "hindi":
-        return transliterate_devanagari(text), "hindi"
+        result, _ = transliterate_devanagari(text), "hindi"
+        # Convert any Indic digits to Latin '0'-'9' in the result.
+        result = _convert_indic_digits(result)
+        return result, "hindi"
     if force_mode == "pungabi":
         # Hidden alias for "punjabi", kept for compatibility.
         force_mode = "punjabi"
     if force_mode == "punjabi":
-        return transliterate_gurmukhi(text), "punjabi"
+        result, _ = transliterate_gurmukhi(text), "punjabi"
+        # Convert any Indic digits to Latin '0'-'9' in the result.
+        result = _convert_indic_digits(result)
+        return result, "punjabi"
     if not text or text.isascii():
         return text, "none"
     script = detect_script(text)
     if script == "devanagari":
-        return transliterate_devanagari(text), "hindi"
+        result, _ = transliterate_devanagari(text), "hindi"
+        # Convert any Indic digits to Latin '0'-'9' in the result.
+        result = _convert_indic_digits(result)
+        return result, "hindi"
     if script == "gurmukhi":
-        return transliterate_gurmukhi(text), "punjabi"
-    return text, "none"
+        result, _ = transliterate_gurmukhi(text), "punjabi"
+        # Convert any Indic digits to Latin '0'-'9' in the result.
+        result = _convert_indic_digits(result)
+        return result, "punjabi"
+    # For other scripts (e.g. latin), still convert any leftover Indic digits.
+    result = transliterate_devanagari(text) if False else text  # placeholder
+    result = _convert_indic_digits(result)
+    return result, "none"
+
+
+def _convert_indic_digits(text: str) -> str:
+    """Convert Indic digits (Devanagari, Gurmukhi, etc.) to Latin '0'-'9'.
+
+    Handles the most common Indic digit blocks:
+      - Devanagari: U+0966–U+096F (०-९)
+      - Gurmukhi:   U+0A66–U+0A6F (੦-੯)
+    Other Indic ranges can be added similarly.
+    """
+    # Devanagari digits ०-९ → 0-9
+    dv_base = 0x0966
+    for i in range(7):
+        ch = chr(dv_base + i)
+        text = text.replace(ch, str(i))
+    # Gurmukhi digits ੦-੯ → 0-9
+    gv_base = 0x0A66
+    for i in range(7):
+        ch = chr(gv_base + i)
+        text = text.replace(ch, str(i))
+    return text
 
 
 # ──────────────────────────── AI transliteration ─────────────────────
-# Optional: Groq's OpenAI-compatible API (free tier, keys start "gsk_").
-# The key comes from the environment (GROQ_API_KEY), never from the source.
-# The AI output is Hinglish; the rule-based transliterator above is the
-# fallback for any line the AI call fails on.
+# Optional Hinglish transliteration via Gemini, OpenAI-compatible (e.g.
+# Groq, OpenAI, Ollama), or Anthropic APIs. Reads AI_API_KEY (or
+# GROQ_API_KEY) and optional AI_PROVIDER / AI_API_URL / AI_MODEL from
+# environment variables or ${XDG_CONFIG_HOME:-~/.config}/ai_api.env
+# (environment wins). The rule-based transliterator above is the fallback
+# for any line the AI call fails on.
 
-_AI_URL = "https://api.groq.com/openai/v1/chat/completions"
-# Groq retired llama-3.3-70b-versatile for free/developer tiers on
-# 2026-08-16 (HTTP 404 model_not_found); gpt-oss-120b is its documented
-# replacement.
-_AI_DEFAULT_MODEL = "openai/gpt-oss-120b"
+_AI_PROVIDER_DEFAULTS: dict[str, tuple[str, str]] = {
+    "gemini": (
+        "https://generativelanguage.googleapis.com/v1beta",
+        "gemini-3.5-flash-lite",
+    ),
+    "anthropic": (
+        "https://api.anthropic.com/v1/messages",
+        "claude-haiku-4-5-20251001",
+    ),
+    "groq": (
+        # Groq's Llama 3.3 model was retired in August 2026.
+        "https://api.groq.com/openai/v1/chat/completions",
+        "openai/gpt-oss-120b",
+    ),
+    "openai": (
+        "https://api.openai.com/v1/chat/completions",
+        "gpt-4o-mini",
+    ),
+}
+_AI_ENV_KEYS = frozenset({
+    # Universal / active-provider settings
+    "AI_API_KEY", "AI_PROVIDER", "AI_API_URL", "AI_MODEL",
+    # Per-provider keys — store all, pick the active one at runtime
+    "GEMINI_API_KEY",
+    "GROQ_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "OPENROUTER_API_KEY",
+    "OPENAI_API_KEY",
+})
 _AI_BATCH = 40  # lines per request; keeps us well inside free-tier limits
 
 _AI_SYSTEM = (
-    "You convert song lyrics written in Devanagari (Hindi) or Gurmukhi "
-    "(Punjabi) into Hinglish: Hindi/Punjabi written in casual Roman "
-    "script, the way people type lyrics on WhatsApp or Instagram.\n"
+    "You are a transliteration engine. Convert song lyrics written in "
+    "Devanagari (Hindi) or Gurmukhi (Punjabi) script into Hinglish: the "
+    "casual Roman-script spelling people actually use when typing lyrics "
+    "on WhatsApp, Instagram, or lyric sites. You are NOT a translator.\n"
+    "\n"
     "Rules:\n"
-    "- Do NOT translate. Keep the original words and meaning.\n"
-    "- Use common Hinglish spellings, not scholarly romanization: "
-    "'mujhe', 'tujhe', 'tera', 'nahi', 'hai', 'kya', 'main', 'tum', "
-    "'dil', 'pyaar', 'zindagi', 'ishq', 'kyun'.\n"
-    "- Plain ASCII only: no diacritics, no macrons, no dots under letters.\n"
-    "- English loanwords written in Indic script (e.g. लव, पार्टी, "
-    "ਗਰਲ) must be spelled as normal English ('love', 'party', 'girl').\n"
-    "- Text already in Latin script stays exactly as it is.\n"
-    "- Punjabi gets the same treatment: 'tainu', 'menu', 'kudi', "
-    "'ni', 'vi', 'haan'.\n"
-    "- Keep punctuation and line breaks as in the input; drop danda "
-    "(।, ॥).\n"
+    "1. Never translate. Preserve every word and its meaning exactly; "
+    "only change the script.\n"
+    "2. Use everyday Hinglish spelling, not academic/IAST romanization. "
+    "Plain ASCII a-z only: no diacritics, no macrons, no dots under "
+    "letters, no apostrophes for retroflex sounds.\n"
+    "3. Favor the short, common spelling over the phonetically 'precise' "
+    "long one, the way people actually type: 'nahi' (not 'nahee'), 'hai', "
+    "'kyun', 'tujhe', 'mujhe', 'tera', 'dil', 'pyaar' or 'pyar', "
+    "'zindagi', 'ishq'. Note में (postposition 'in') is 'mein', while "
+    "मैं ('I') is 'main' — don't mix these up.\n"
+    "4. A word-final long ी/ੀ sound is written as a short 'i', not "
+    "'ee': भी -> bhi, नहीं -> nahi, सही -> sahi, कुड़ी -> kudi, "
+    "ਸੋਹਣੀ -> sohni. Never add an extra 'ee' at the end of a word.\n"
+    "5. A word-final आ/ਾ sound is usually written short too: का -> ka, "
+    "वाला/वाली -> wala/wali, ना -> na.\n"
+    "6. English loanwords written in Indic script (लव, पार्टी, गर्ल, "
+    "ਗਰਲ, ਪਾਰਟੀ) must come back as the normal English spelling: "
+    "'love', 'party', 'girl' — not a phonetic respelling.\n"
+    "7. Text already in Latin script, numbers, and punctuation must be "
+    "left exactly as-is, character for character.\n"
+    "8. Keep line breaks and line order exactly as given, one output "
+    "line per input line. Drop danda marks (।, ॥) without replacing "
+    "them with anything.\n"
+    "9. Keep the output lowercase unless the input already contains "
+    "Latin capital letters worth preserving (e.g. a proper noun spelled "
+    "in English).\n"
+    "\n"
     "Examples:\n"
     "  तेरे बिना जिया जाए ना -> tere bina jiya jaye na\n"
     "  मुझे लव है तुझसे -> mujhe love hai tujhse\n"
     "  ਤੈਨੂੰ ਵੇਖ ਕੇ ਦਿਲ ਧੜਕੇ -> tainu vekh ke dil dhadke\n"
-    "Reply with ONLY a JSON object of the form {\"lines\": [...]} "
-    "containing exactly as many strings as the input, in the same order."
+    "  ਕੁੜੀ ਸੋਹਣੀ ਬੜੀ ਨੀ -> kudi sohni badi ni\n"
+    "\n"
+    "Output format: reply with ONLY a single JSON object of the exact "
+    "form {\"lines\": [...]}, containing exactly as many strings as the "
+    "input had, in the same order. No markdown code fences, no "
+    "preamble, no commentary, no extra keys."
 )
 
 
 @dataclass
 class _AIConfig:
     enabled: bool = False
+    provider: str = "groq"
     key: str = ""
-    model: str = _AI_DEFAULT_MODEL
+    url: str = _AI_PROVIDER_DEFAULTS["groq"][0]
+    model: str = _AI_PROVIDER_DEFAULTS["groq"][1]
     warned: bool = False
 
 
 _AI = _AIConfig()
+_AI_CANDIDATES: list[tuple[str, str, str, str]] = []
+_AI_USED_MODELS: set[str] = set()
+
+
+def _ai_env_path() -> str:
+    cfg_dir = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(cfg_dir, "ai_api.env")
+
+
+def _load_ai_env(path: str | None = None) -> dict[str, str]:
+    """Parse KEY=VALUE lines for known AI config keys without executing shell."""
+    env_path = path or _ai_env_path()
+    result: dict[str, str] = {}
+    try:
+        with open(env_path, encoding="utf-8") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export "):].lstrip()
+                if "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                if k not in _AI_ENV_KEYS:
+                    continue
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                    v = v[1:-1]
+                if v and k not in result:
+                    result[k] = v
+    except OSError:
+        pass
+    return result
+
+
+# Per-provider key names in env / file
+_AI_PROVIDER_KEYS: dict[str, str] = {
+    "gemini":      "GEMINI_API_KEY",
+    "groq":        "GROQ_API_KEY",
+    "anthropic":   "ANTHROPIC_API_KEY",
+    "openrouter":  "OPENROUTER_API_KEY",
+    "openai":      "OPENAI_API_KEY",
+}
+
+# openrouter uses the OpenAI-compatible wire format
+_AI_OPENAI_COMPAT = frozenset({"groq", "openai", "openrouter"})
+
+
+def _detect_ai_provider(key: str, url: str, explicit: str = "") -> str:
+    """Determine provider from explicit setting, URL, or API key prefix."""
+    if explicit and explicit.lower() not in ("", "auto"):
+        prov = explicit.lower()
+        known = set(_AI_PROVIDER_DEFAULTS) | {"openrouter"}
+        if prov not in known:
+            raise ValueError(f"Unknown AI_PROVIDER: {explicit!r}. "
+                             f"Use one of: {', '.join(sorted(known))}")
+        return prov
+    if url:
+        low = url.lower()
+        if "generativelanguage.googleapis.com" in low:
+            return "gemini"
+        if "api.anthropic.com" in low:
+            return "anthropic"
+        if "api.groq.com" in low:
+            return "groq"
+        if "openrouter.ai" in low:
+            return "openrouter"
+        return "openai"
+    if key.startswith(("AQ.", "AIza")):
+        return "gemini"
+    if key.startswith("sk-ant-"):
+        return "anthropic"
+    if key.startswith("gsk_"):
+        return "groq"
+    if key.startswith("sk-or-"):
+        return "openrouter"
+    return "openai"
+
+
+def _resolve_ai_config(model_override: str | None = None,
+                       env_path: str | None = None) -> tuple[str, str, str, str]:
+    """Resolve (provider, key, url, model); raises ValueError if key missing.
+
+    Priority (high → low):
+      1. Environment variables (AI_API_KEY / GEMINI_API_KEY / GROQ_API_KEY …)
+      2. Keys in ~/.config/ai_api.env
+    AI_PROVIDER selects which per-provider key to use; AI_API_KEY always wins.
+    """
+    file_cfg = _load_ai_env(env_path)
+
+    def cfg_get(name: str) -> str:
+        return os.environ.get(name, "").strip() or file_cfg.get(name, "")
+
+    # 1. Determine the requested provider (before we know the key)
+    explicit_provider = cfg_get("AI_PROVIDER")
+    custom_url        = cfg_get("AI_API_URL")
+
+    # 2. Collect all available keys (env wins over file for each slot)
+    all_keys: dict[str, str] = {}
+    for prov, env_name in _AI_PROVIDER_KEYS.items():
+        v = os.environ.get(env_name, "").strip() or file_cfg.get(env_name, "")
+        if v:
+            all_keys[prov] = v
+    universal = os.environ.get("AI_API_KEY", "").strip() or file_cfg.get("AI_API_KEY", "")
+
+    # 3. AI_API_KEY is the universal override — use it as the key.
+    #    Provider is still determined by AI_PROVIDER (if set) or key prefix.
+    if universal:
+        key = universal
+        provider = _detect_ai_provider(universal, custom_url, explicit_provider)
+    elif explicit_provider and explicit_provider.lower() not in ("", "auto"):
+        # Explicit provider → look up its dedicated key
+        prov_name = explicit_provider.lower()
+        key = all_keys.get(prov_name, "")
+        provider = prov_name
+    elif all_keys:
+        # No explicit provider: use the first key stored, detect provider from prefix
+        first_prov, first_key = next(iter(all_keys.items()))
+        key = first_key
+        provider = _detect_ai_provider(first_key, custom_url)
+    else:
+        key = ""
+        provider = _detect_ai_provider("", custom_url, explicit_provider)
+
+    # 4. Resolve URL and model
+    # openrouter shares openai wire format but has its own defaults
+    if provider == "openrouter":
+        default_url   = "https://openrouter.ai/api/v1/chat/completions"
+        default_model = "meta-llama/llama-3.3-70b-instruct:free"
+    else:
+        default_url, default_model = _AI_PROVIDER_DEFAULTS.get(
+            provider, _AI_PROVIDER_DEFAULTS["openai"])
+    url   = custom_url or default_url
+    model = (model_override or "").strip() or cfg_get("AI_MODEL") or default_model
+
+    if not key and not (provider in _AI_OPENAI_COMPAT and custom_url):
+        prov_key = _AI_PROVIDER_KEYS.get(provider, "AI_API_KEY")
+        raise ValueError(
+            f"--ai: no API key found for provider '{provider}'.\n"
+            f"  Add  {prov_key}=\"your-key\"  to ~/.config/ai_api.env,\n"
+            f"  or set AI_PROVIDER to switch to a provider whose key is already stored."
+        )
+    return provider, key, url, model
+
+
+def _resolve_ai_candidates(
+    model_override: str | None = None,
+    env_path: str | None = None,
+) -> list[tuple[str, str, str, str]]:
+    """Resolve the preferred API and every other configured provider key."""
+    primary: tuple[str, str, str, str] | None = None
+    primary_error: ValueError | None = None
+    try:
+        primary = _resolve_ai_config(model_override, env_path)
+    except ValueError as exc:
+        primary_error = exc
+
+    file_cfg = _load_ai_env(env_path)
+    candidates = [primary] if primary else []
+    for provider, key_name in _AI_PROVIDER_KEYS.items():
+        key = os.environ.get(key_name, "").strip() or file_cfg.get(key_name, "")
+        if not key or (primary and provider == primary[0]):
+            continue
+        if provider == "openrouter":
+            url = "https://openrouter.ai/api/v1/chat/completions"
+            model = "meta-llama/llama-3.3-70b-instruct:free"
+        else:
+            url, model = _AI_PROVIDER_DEFAULTS[provider]
+        candidate = (provider, key, url, model)
+        if candidate not in candidates:
+            candidates.append(candidate)
+
+    if not candidates:
+        if primary_error:
+            raise primary_error
+        raise ValueError("--ai: no configured AI provider or API key found")
+    return candidates
 
 
 def _has_indic(text: str) -> bool:
     return detect_script(text) != "latin"
 
 
+def _ai_cache_key(lyrics: SyncedLyrics, originals: list[str]) -> str:
+    value = json.dumps({
+        "prompt": _AI_SYSTEM,
+        "title": lyrics.title,
+        "artist": lyrics.artist,
+        "album": lyrics.album,
+        "lines": [
+            {"time_ms": line.time_ms, "text": text}
+            for line, text in zip(lyrics.lines, originals)
+        ],
+    }, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _ai_cache_db_path() -> str:
+    return os.path.expanduser("~/.cache/lyricsync/ai.sqlite3")
+
+
+def _ai_cache_load(
+    lyrics: SyncedLyrics, originals: list[str],
+) -> tuple[list[str], str] | None:
+    """Load one complete lyric's AI transliteration from the local cache."""
+    path = _ai_cache_db_path()
+    key = _ai_cache_key(lyrics, originals)
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        with sqlite3.connect(path, timeout=10) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS lyric_cache "
+                       "(cache_key TEXT PRIMARY KEY, lines TEXT NOT NULL, "
+                       "model TEXT NOT NULL)")
+            row = db.execute(
+                "SELECT lines, model FROM lyric_cache WHERE cache_key = ?",
+                (key,),
+            ).fetchone()
+        try:
+            os.chmod(path, 0o600)
+            os.chmod(os.path.dirname(path), 0o700)
+        except OSError:
+            pass
+    except (OSError, sqlite3.Error):
+        return None
+    if not row:
+        return None
+    try:
+        lines = json.loads(row[0])
+    except json.JSONDecodeError:
+        return None
+    if (not isinstance(lines, list) or len(lines) != len(originals)
+            or not all(isinstance(line, str) for line in lines)):
+        return None
+    return lines, row[1]
+
+
+def _ai_cache_store(
+    lyrics: SyncedLyrics, originals: list[str], output: list[str], model: str,
+) -> None:
+    """Store a complete AI-transliterated lyric, best-effort."""
+    if len(originals) != len(output):
+        return
+    path = _ai_cache_db_path()
+    key = _ai_cache_key(lyrics, originals)
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        with sqlite3.connect(path, timeout=10) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS lyric_cache "
+                       "(cache_key TEXT PRIMARY KEY, lines TEXT NOT NULL, "
+                       "model TEXT NOT NULL)")
+            db.execute(
+                "INSERT INTO lyric_cache(cache_key, lines, model) "
+                "VALUES (?, ?, ?) ON CONFLICT(cache_key) DO UPDATE SET "
+                "lines=excluded.lines, model=excluded.model",
+                (key, json.dumps(output, ensure_ascii=False), model),
+            )
+        try:
+            os.chmod(path, 0o600)
+            os.chmod(os.path.dirname(path), 0o700)
+        except OSError:
+            pass
+    except (OSError, sqlite3.Error):
+        pass
+
+
+def _strip_code_fences(text: str) -> str:
+    """Remove an outer ```...``` markdown fence if a model emitted one."""
+    t = text.strip()
+    if t.startswith("```") and t.endswith("```"):
+        first_nl = t.find("\n")
+        if first_nl != -1:
+            t = t[first_nl + 1:-3].strip()
+    return t
+
+
+def _build_ai_request(texts: list[str]) -> tuple[str, dict[str, str], bytes]:
+    """Build (url, headers, body_bytes) for the configured AI provider."""
+    headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "User-Agent": _USER_AGENT,
+    }
+    user_json = json.dumps({"lines": texts}, ensure_ascii=False)
+
+    if _AI.provider == "gemini":
+        base_url = _AI.url.rstrip("/")
+        if ":generateContent" in base_url:
+            url = base_url
+        else:
+            model_name = _AI.model.removeprefix("models/")
+            url = f"{base_url}/models/{model_name}:generateContent"
+        headers["x-goog-api-key"] = _AI.key
+        payload: dict = {
+            "systemInstruction": {"parts": [{"text": _AI_SYSTEM}]},
+            "contents": [{"role": "user", "parts": [{"text": user_json}]}],
+            "generationConfig": {
+                "temperature": 0,
+                "responseMimeType": "application/json",
+            },
+        }
+    elif _AI.provider == "anthropic":
+        url = _AI.url
+        headers["x-api-key"] = _AI.key
+        headers["anthropic-version"] = "2023-06-01"
+        payload = {
+            "model": _AI.model,
+            "max_tokens": 4096,
+            "temperature": 0,
+            "system": _AI_SYSTEM,
+            "messages": [{"role": "user", "content": user_json}],
+        }
+    else:
+        url = _AI.url
+        if _AI.key:
+            headers["Authorization"] = f"Bearer {_AI.key}"
+        if _AI.provider == "openrouter":
+            headers["HTTP-Referer"] = "https://github.com/lyricsync"
+            headers["X-Title"] = "lyricsync"
+        payload = {
+            "model": _AI.model,
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": _AI_SYSTEM},
+                {"role": "user", "content": user_json},
+            ],
+        }
+        if _AI.model.startswith("openai/gpt-oss"):
+            # gpt-oss thinks before answering. Without a low reasoning budget it
+            # can spend the whole default completion allowance on reasoning and
+            # return empty content, which Groq rejects as invalid JSON.
+            payload["reasoning_effort"] = "low"
+            payload["max_completion_tokens"] = 4096
+
+    return url, headers, json.dumps(payload).encode()
+
+
+class _AIBlockedError(Exception):
+    """Raised when an AI provider blocks a batch (e.g. Gemini RECITATION)."""
+
+
+def _extract_ai_content(resp_data: dict) -> str:
+    """Extract raw text content from the configured provider's JSON response."""
+    if _AI.provider == "gemini":
+        cand = resp_data["candidates"][0]
+        parts = cand.get("content", {}).get("parts")
+        if not parts:
+            raise _AIBlockedError(str(cand.get("finishReason") or "blocked"))
+        text = "".join(
+            p.get("text", "") for p in parts
+            if isinstance(p, dict) and not p.get("thought")
+        )
+    elif _AI.provider == "anthropic":
+        blocks = resp_data["content"]
+        text = "".join(
+            b.get("text", "") for b in blocks
+            if isinstance(b, dict) and b.get("type") == "text"
+        )
+    else:
+        text = resp_data["choices"][0]["message"]["content"]
+    return _strip_code_fences(text)
+
+
 def _ai_request(texts: list[str], timeout: float = 30.0,
                 retries: int = 1) -> list[str] | None:
     """Send one batch; return the transliterated lines or None on failure."""
-    payload: dict = {
-        "model": _AI.model,
-        "temperature": 0,
-        "response_format": {"type": "json_object"},
-        "messages": [
-            {"role": "system", "content": _AI_SYSTEM},
-            {"role": "user",
-             "content": json.dumps({"lines": texts}, ensure_ascii=False)},
-        ],
-    }
-    if _AI.model.startswith("openai/gpt-oss"):
-        # gpt-oss thinks before answering. Without a low reasoning budget it
-        # can spend the whole default completion allowance on reasoning and
-        # return empty content, which Groq rejects as invalid JSON.
-        payload["reasoning_effort"] = "low"
-        payload["max_completion_tokens"] = 4096
-    body = json.dumps(payload).encode()
-    req = urllib.request.Request(
-        _AI_URL, data=body, method="POST",
-        headers={
-            "Authorization": f"Bearer {_AI.key}",
-            "Content-Type": "application/json",
-            "User-Agent": _USER_AGENT,
-        })
+    url, headers, body = _build_ai_request(texts)
+    req = urllib.request.Request(url, data=body, method="POST", headers=headers)
     for attempt in range(1 + retries):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                payload = json.loads(resp.read().decode())
-            content = payload["choices"][0]["message"]["content"]
+                resp_data = json.loads(resp.read().decode())
+            content = _extract_ai_content(resp_data)
             out = json.loads(content).get("lines")
             if (isinstance(out, list) and len(out) == len(texts)
                     and all(isinstance(s, str) for s in out)):
                 return out
             return None  # wrong shape/length: don't retry
+        except _AIBlockedError:
+            raise
         except urllib.error.HTTPError as exc:
             if (exc.code == 429 or 500 <= exc.code < 600) \
                     and attempt < retries:
                 time.sleep(1.0 * (attempt + 1))
                 continue
-            if not _AI.warned:
-                _AI.warned = True
-                detail = ""
-                try:
-                    err = json.loads(exc.read().decode()).get("error", {})
-                    detail = str(err.get("message") or err.get("code") or "")
-                except (OSError, UnicodeDecodeError, json.JSONDecodeError,
-                        AttributeError):
-                    pass
-                if detail:
-                    detail = f": {detail[:160].rstrip('. ')}"
-                else:
-                    detail = f" (model {_AI.model})"
-                _warn(f"[ai] HTTP {exc.code}{detail}; using rule-based "
-                      "transliteration")
             return None
         except (urllib.error.URLError, OSError, KeyError, IndexError,
                 TypeError, AttributeError, UnicodeDecodeError,
@@ -677,12 +1131,44 @@ def _ai_request(texts: list[str], timeout: float = 30.0,
             if attempt < retries:
                 time.sleep(0.5)
                 continue
-            if not _AI.warned:
-                _AI.warned = True
-                _warn("[ai] request failed; using rule-based "
-                      "transliteration")
             return None
     return None
+
+
+def _ai_transliterate_batch(texts: list[str]) -> list[str | None]:
+    """Transliterate a batch, splitting in half if content-filtered."""
+    global _AI_CANDIDATES
+    candidates = _AI_CANDIDATES or [(_AI.provider, _AI.key, _AI.url, _AI.model)]
+    blocked: list[str] = []
+    for candidate in candidates:
+        _AI.provider, _AI.key, _AI.url, _AI.model = candidate
+        try:
+            result = _ai_request(texts)
+        except _AIBlockedError as exc:
+            blocked.append(str(exc))
+            continue
+        if result is not None:
+            if candidate != candidates[0]:
+                if not _AI.warned:
+                    _warn(f"[ai] {candidates[0][0]} failed; switched to "
+                          f"{candidate[0]}")
+                    _AI.warned = True
+                _AI_CANDIDATES = [candidate] + [
+                    item for item in candidates if item != candidate
+                ]
+            return list(result)
+
+    if blocked and len(texts) > 1:
+        mid = len(texts) // 2
+        return (_ai_transliterate_batch(texts[:mid])
+                + _ai_transliterate_batch(texts[mid:]))
+    if not _AI.warned:
+        _AI.warned = True
+        providers = ", ".join(item[0] for item in candidates)
+        reason = f"; blocked: {blocked[0]}" if blocked else ""
+        _warn(f"[ai] all configured APIs failed ({providers}){reason}; "
+              "using rule-based transliteration")
+    return [None] * len(texts)
 
 
 def ai_transliterate_lines(lines: list[LyricLine]) -> bool:
@@ -693,18 +1179,29 @@ def ai_transliterate_lines(lines: list[LyricLine]) -> bool:
     untouched so the caller can restore its fallback. Returns True when at
     least one line was replaced.
     """
-    changed = False
+    global _AI_USED_MODELS
+    _AI_USED_MODELS = set()
     targets = [l for l in lines if _has_indic(l.text)]
-    for i in range(0, len(targets), _AI_BATCH):
-        chunk = targets[i:i + _AI_BATCH]
-        result = _ai_request([l.text for l in chunk])
-        if result is None:
-            continue
-        for line, new in zip(chunk, result):
-            new = re.sub(r"\s+", " ", new).strip()
-            if new and not _has_indic(new):
-                line.text = new
-                changed = True
+    if not targets:
+        return False
+    unique_texts = list(dict.fromkeys(l.text for l in targets))
+    mapping: dict[str, str] = {}
+    batch_size = 15 if _AI.provider == "gemini" else _AI_BATCH
+    for i in range(0, len(unique_texts), batch_size):
+        chunk = unique_texts[i:i + batch_size]
+        for orig, new in zip(chunk, _ai_transliterate_batch(chunk)):
+            if new is None:
+                continue
+            cleaned = re.sub(r"\s+", " ", new).strip()
+            if cleaned and not _has_indic(cleaned):
+                mapping[orig] = cleaned
+                label = f"{_AI.provider}/{_AI.model}"
+                _AI_USED_MODELS.add(label)
+    changed = False
+    for line in targets:
+        if line.text in mapping:
+            line.text = mapping[line.text]
+            changed = True
     return changed
 
 
@@ -718,17 +1215,37 @@ def transliterate_lyrics(lyrics: SyncedLyrics,
         line.text = translit
         if mode != "none":
             modes.add(mode)
-    if modes and _AI.enabled:
-        # Give the model the original script, but keep the rule-based
-        # text as the fallback for any line the AI doesn't improve.
+    if modes:
+        # Check the whole-lyric cache even without --ai. A cache miss only
+        # makes API requests when --ai was explicitly enabled.
         fallback = [line.text for line in lyrics.lines]
-        for line, orig in zip(lyrics.lines, originals):
-            line.text = orig
-        if ai_transliterate_lines(lyrics.lines):
+        cached = _ai_cache_load(lyrics, originals)
+        if cached is not None:
+            cached_lines, cached_model = cached
+            for line, text in zip(lyrics.lines, cached_lines):
+                line.text = text
             lyrics.ai_used = True
-        for line, orig, fb in zip(lyrics.lines, originals, fallback):
-            if line.text == orig and _has_indic(orig):
-                line.text = fb  # AI skipped this line: use rule-based
+            lyrics.ai_model = cached_model
+            lyrics.ai_cached = True
+        elif _AI.enabled:
+            # Keep local transliteration as the fallback for AI misses.
+            for line, orig in zip(lyrics.lines, originals):
+                line.text = orig
+            ai_changed = ai_transliterate_lines(lyrics.lines)
+            complete = ai_changed and all(
+                not _has_indic(line.text) for line in lyrics.lines
+            )
+            if ai_changed:
+                lyrics.ai_used = True
+                lyrics.ai_model = ", ".join(sorted(_AI_USED_MODELS))
+            if complete:
+                _ai_cache_store(
+                    lyrics, originals, [line.text for line in lyrics.lines],
+                    lyrics.ai_model,
+                )
+            for line, orig, fb in zip(lyrics.lines, originals, fallback):
+                if line.text == orig and _has_indic(orig):
+                    line.text = fb  # AI skipped this line: use rule-based
     mode_str = modes.pop() if len(modes) == 1 else (
         "/".join(sorted(modes)) if modes else "none"
     )
@@ -1794,11 +2311,15 @@ def output_once(lyrics: SyncedLyrics, translit_mode: str | None = None) -> None:
 
 def output_json(lyrics: SyncedLyrics, translit_mode: str | None = None) -> None:
     lyrics, mode = transliterate_lyrics(lyrics, translit_mode)
+    source = lyrics.source + (" cached" if lyrics.ai_cached else "")
+    if lyrics.ai_used:
+        source += f" + AI:{lyrics.ai_model}"
     result = {
         "title": lyrics.title,
         "artist": lyrics.artist,
         "album": lyrics.album,
-        "source": lyrics.source,
+        "source": source,
+        "ai_model": lyrics.ai_model or None,
         "transliteration_mode": mode,
         "synced": lyrics.synced,
         "lines": [
@@ -1927,8 +2448,10 @@ def output_tui(lyrics: SyncedLyrics | None, player: Player,
             if lyrics is None or h < 1 or w < 1:
                 return
             footer = f" Source:{lyrics.source}"
+            if lyrics.ai_cached:
+                footer += " cached"
             if lyrics.ai_used:
-                footer += " (AI)"
+                footer += f" + AI:{lyrics.ai_model or 'used'}"
             if unsynced:
                 footer += " unsynced"
             footer += " "
@@ -2264,13 +2787,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--player", type=str, default=None,
                    help="Player backend: mpris, mpd, cmus (or auto-detect)")
     p.add_argument("--transliterate", type=_transliterate_mode, default=None,
-                   choices=["hindi", "punjabi"],
-                   help="Force transliteration mode: hindi or punjabi")
+                   choices=["hindi", "punjabi", "hinglish"],
+
+                   help="Force transliteration mode: hindi (Devanagari), punjabi (Gurmukhi), "
+                         "or hinglish (Hinglish-style Hindi/Punjabi spelling).")
+
     p.add_argument("--ai", action="store_true",
-                   help="Use Groq AI for Hinglish transliteration (needs "
-                        "GROQ_API_KEY); falls back to the built-in rules")
-    p.add_argument("--ai-model", type=str, default=_AI_DEFAULT_MODEL,
-                   help=f"Groq model (default: {_AI_DEFAULT_MODEL})")
+                   help="Use AI for Hinglish transliteration (reads "
+                        "~/.config/ai_api.env or AI_API_KEY / GROQ_API_KEY; "
+                        "caches in ~/.cache/lyricsync/ai.sqlite3 and falls "
+                        "back to the built-in rules")
+    p.add_argument("--ai-model", type=str, default=None,
+                   help="AI model override (default depends on provider, "
+                        "e.g. gemini-3.5-flash-lite for Gemini or "
+                        "openai/gpt-oss-120b for Groq)")
     p.add_argument("--artist", type=str, default=None,
                    help="Artist name (for manual lookup)")
     p.add_argument("--title", type=str, default=None,
@@ -2292,18 +2822,26 @@ def resolve_providers(name: str | None) -> list[LyricsProvider]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    global _AI_CANDIDATES
     parser = build_parser()
     args = parser.parse_args(argv)
 
     if args.ai:
-        key = os.environ.get("GROQ_API_KEY", "").strip()
-        if not key:
-            print("--ai needs the GROQ_API_KEY environment variable "
-                  "(a gsk_... key from console.groq.com)", file=sys.stderr)
+        try:
+            _AI_CANDIDATES = _resolve_ai_candidates(args.ai_model)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
             return 1
+        provider, key, url, model = _AI_CANDIDATES[0]
         _AI.enabled = True
+        _AI.provider = provider
         _AI.key = key
-        _AI.model = args.ai_model
+        _AI.url = url
+        _AI.model = model
+        _AI.warned = False
+    else:
+        _AI.enabled = False
+        _AI_CANDIDATES = []
 
     if args.notify and not _NOTIFY_CMD:
         print("notify-send is not installed; cannot show notifications",

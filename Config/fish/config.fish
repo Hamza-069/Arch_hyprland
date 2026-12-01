@@ -68,3 +68,9 @@ function spf
         rm -f -- "$spf_last_dir" >>/dev/null
     end
 end
+
+# Added by Antigravity CLI installer
+set -gx PATH "/home/ham/.local/bin" $PATH
+
+# kilo
+set -gx PATH /home/ham/.kilo/bin $PATH

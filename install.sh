@@ -20,7 +20,7 @@ OFFICIAL_PACKAGES=(
 
 AUR_PACKAGES=(
   ttf-jetbrains-mono-nerd clipvault tree-sitter-cli qrc waybar-git localsend-bin
-  rofi-calc peaclock keybase-bin
+  rofi-calc peaclock
 )
 
 LOG_FILE="/tmp/arch_hyprland_install.log"

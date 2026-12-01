@@ -1,2 +1,4 @@
 *.env
 Config/kitty/kitty.conf.bak
+etc/__pycache__/
+

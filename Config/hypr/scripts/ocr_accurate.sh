@@ -11,7 +11,7 @@
 #   --lang LANGS   Tesseract languages, e.g. swe+eng (default: eng)
 #
 # Configuration: environment variables, or KEY=VALUE lines in
-# ${XDG_CONFIG_HOME:-~/.config}/text-extractor.env (environment wins).
+# ${XDG_CONFIG_HOME:-~/.config}/ai_api.env (environment wins).
 #   AI_API_KEY     enables AI (not needed for local servers such as Ollama)
 #   AI_PROVIDER    auto | openai | gemini | anthropic          (default: auto)
 #   AI_API_URL     endpoint override (OpenAI-compatible, Gemini base URL, ...)
@@ -28,7 +28,7 @@ set -euo pipefail
 umask 077
 
 readonly APP="Text Extractor"
-readonly CONFIG_KEYS=(AI_API_KEY AI_PROVIDER AI_API_URL AI_MODEL AI_TIMEOUT AI_PROMPT AI_SYSTEM_PROMPT OCR_LANG OCR_TIMEOUT)
+readonly CONFIG_KEYS=(AI_API_KEY OPENAI_API_KEY GEMINI_API_KEY ANTHROPIC_API_KEY GROQ_API_KEY AI_PROVIDER AI_API_URL AI_MODEL AI_TIMEOUT AI_PROMPT AI_SYSTEM_PROMPT OCR_LANG OCR_TIMEOUT)
 readonly DEFAULT_SYSTEM_PROMPT='You are an OCR engine that transcribes a screenshot into plain text for the clipboard.
 - Output only the text visible in the image, in natural reading order: top to bottom, finishing one column before starting the next.
 - Copy it exactly: keep wording, spelling, capitalization, punctuation, numbers and symbols as shown, even if they look wrong. Never correct, translate, summarize or explain.
@@ -133,6 +133,23 @@ apply_defaults() {
   : "${AI_TIMEOUT:=60}" "${AI_PROMPT:=Transcribe the text in this image.}"
   : "${AI_SYSTEM_PROMPT:=$DEFAULT_SYSTEM_PROMPT}"
   : "${OCR_LANG:=eng}" "${OCR_TIMEOUT:=60}"
+
+  # Accept provider-specific names used by ai_api.env as well as AI_API_KEY.
+  if [[ -z "$AI_API_KEY" ]]; then
+    case "$AI_PROVIDER" in
+    gemini) AI_API_KEY="${GEMINI_API_KEY:-}" ;;
+    anthropic) AI_API_KEY="${ANTHROPIC_API_KEY:-}" ;;
+    openai) AI_API_KEY="${OPENAI_API_KEY:-}" ;;
+    groq) AI_API_KEY="${GROQ_API_KEY:-}" ;;
+    auto)
+      if [[ -n "${GEMINI_API_KEY:-}" ]]; then AI_API_KEY="$GEMINI_API_KEY"
+      elif [[ -n "${ANTHROPIC_API_KEY:-}" ]]; then AI_API_KEY="$ANTHROPIC_API_KEY"
+      elif [[ -n "${OPENAI_API_KEY:-}" ]]; then AI_API_KEY="$OPENAI_API_KEY"
+      elif [[ -n "${GROQ_API_KEY:-}" ]]; then AI_API_KEY="$GROQ_API_KEY"
+      fi
+      ;;
+    esac
+  fi
 
   # AI is on when a key or a custom endpoint is configured (Ollama needs no key).
   if ! $FORCE_LOCAL && [[ -n "$AI_API_KEY$AI_API_URL" ]]; then USE_AI=true; fi

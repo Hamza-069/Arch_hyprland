@@ -11,7 +11,7 @@ hl.config({
 		border_size = 2,
 
 		col = {
-			active_border = "rgb(83a598)",
+			active_border = "rgb(FFFFFF)",
 			inactive_border = "rgb(595959)",
 		},
 
@@ -24,7 +24,7 @@ hl.config({
 		layout = "dwindle",
 	},
 	decoration = {
-		rounding = 0,
+		rounding = 3,
 		rounding_power = 2,
 
 		-- Change transparency of focused and unfocused windows
