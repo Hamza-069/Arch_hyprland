@@ -132,15 +132,25 @@ run_ocr() { # run_ocr <image>
 
   if has timeout; then cmd=(timeout "$OCR_TIMEOUT" "${cmd[@]}"); fi
 
-  OCR_IMAGE="$img" OCR_LANG="$LANG_OCR" \
+  local start_ns
+  start_ns=$(date +%s%N)
+  OCR_IMAGE="$img" OCR_LANG="$LANG_OCR" OCR_START_NS="$start_ns" \
     OCR_META="$WORKDIR/meta" "${cmd[@]}" >"$WORKDIR/text.txt" 2>"$WORKDIR/ocr.log" <<'PY' || rc=$?
 import os
 import re
 import statistics
 import sys
+import time
 
 from PIL import Image, ImageOps
 from rapidocr import RapidOCR
+
+try:
+    started_ns = int(os.environ.get("OCR_START_NS", "0") or 0)
+except ValueError:
+    started_ns = 0
+if not started_ns:
+    started_ns = time.time_ns()
 
 params = {
     "Rec.lang_type": os.environ.get("OCR_LANG", "en"),
@@ -312,7 +322,6 @@ def better_result(alt_texts, texts):
 image_path = os.environ["OCR_IMAGE"]
 result = engine(image_path)
 texts, rows, groups = extract(result)
-spent = float(getattr(result, "elapse", 0) or 0)
 
 # Low-res signs and tiny captures can come back empty or as a single digit.
 # For those only, try a contrast-stretched pass (and then 2x if still empty).
@@ -327,13 +336,11 @@ if text_weight(texts) <= 2:
                 auto_img = up_img = None
         if auto_img is not None:
             alt_result = engine(auto_img)
-            spent += float(getattr(alt_result, "elapse", 0) or 0)
             alt_texts, alt_rows, alt_groups = extract(alt_result)
             if better_result(alt_texts, texts):
                 result, texts, rows, groups = alt_result, alt_texts, alt_rows, alt_groups
         if not texts and up_img is not None:
             alt_result = engine(up_img)
-            spent += float(getattr(alt_result, "elapse", 0) or 0)
             alt_texts, alt_rows, alt_groups = extract(alt_result)
             if better_result(alt_texts, texts):
                 result, texts, rows, groups = alt_result, alt_texts, alt_rows, alt_groups
@@ -362,7 +369,6 @@ if code_mode and groups is not None and needs_contrast:
             alt_img = ImageOps.autocontrast(im.convert("RGB"), cutoff=3) if small else None
         if alt_img is not None:
             alt_result = engine(alt_img)
-            spent += float(getattr(alt_result, "elapse", 0) or 0)
             alt_texts, alt_rows, alt_groups = extract(alt_result)
             alt_lines = (
                 [render(g) for g in alt_groups] if alt_groups is not None else alt_texts
@@ -431,8 +437,11 @@ else:
 if lines:
     sys.stdout.write("\n".join(lines))
 
+# Wall clock, not just RapidOCR's inference time: include startup, model load
+# and every retry/contrast pass.
+wall = (time.time_ns() - started_ns) / 1e9
 with open(os.environ["OCR_META"], "w", encoding="utf-8") as fh:
-    fh.write(f"{len(lines)}\n{spent:.1f}\n{int(code_mode)}\n")
+    fh.write(f"{len(lines)}\n{wall:.1f}\n{int(code_mode)}\n")
 PY
 
   if ((rc != 0)); then
