@@ -100,7 +100,8 @@ hl.bind(mainMod .. " + SHIFT + R", hl.dsp.exec_cmd("~/.config/hypr/scripts/reloa
 
 ---- SCREENSHOT / OCR / COLOR PICKER ----
 -- OCR
-hl.bind("CONTROL + XF86FullScreen", hl.dsp.exec_cmd("~/.config/hypr/scripts/ocr_accurate.sh"))
+hl.bind(mainMod .. " + O", hl.dsp.exec_cmd("~/.config/hypr/scripts/ocr_accurate.sh"))
+hl.bind(mainMod .. " + SHIFT + O", hl.dsp.exec_cmd("~/.config/hypr/scripts/ocr_paddle.sh"))
 -- Hyprshot
 hl.bind("XF86LaunchA", hl.dsp.exec_cmd("hyprshot -m output --output-folder  ~/Pictures/Screenshots/"))
 hl.bind(mainMod .. " + XF86LaunchA", hl.dsp.exec_cmd("hyprshot -m region --output-folder  ~/Pictures/Screenshots/"))

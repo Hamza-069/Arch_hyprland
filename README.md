@@ -6,7 +6,9 @@ My personal [Arch Linux](https://archlinux.org/) + [Hyprland](https://hypr.land/
 >
 > These dotfiles are tailored to my hardware and workflow. They may contain personal paths, hardware-specific settings, and dependencies you don't have.
 >
-> **Review everything before running it.** `install.sh` installs packages, edits `/etc/systemd/logind.conf`, changes default applications, and reloads Hyprland. `setup.sh` only deploys configs, but it still overwrites files in `~/.config/`.
+> **🚫 Do not run `install.sh`.** It is my personal installer, written for my machine only. It updates the system, installs a long list of packages, builds `spotify-adblock` from source, edits `/etc/systemd/logind.conf`, changes default MIME applications, and reloads Hyprland. Use it as a **reference for the package list** and install what you actually need yourself.
+>
+> **✅ Use `setup.sh` instead.** It only copies configs into `~/.config/` with automatic backups — it never installs packages and never touches system files. It still overwrites existing configs, so review the files first.
 
 ## 📑 Table of Contents
 
@@ -24,12 +26,12 @@ My personal [Arch Linux](https://archlinux.org/) + [Hyprland](https://hypr.land/
 
 ## 🚀 Installation
 
-The repository has two main scripts:
+The repository has two scripts, and they do very different things:
 
-- **`install.sh`** — installs packages and makes system-wide changes.
-- **`setup.sh`** — deploys the configs to `~/.config/` with automatic backups.
+- **`setup.sh`** — **recommended, and the only one meant for other people.** Deploys the configs to `~/.config/` with automatic backups.
+- **`install.sh`** — **my personal installer. Do not run it.** Details in [step 3](#3-install-the-packages-you-need).
 
-For a full setup, follow the steps below in order.
+Follow the steps below in order.
 
 ### 1. Clone the repository
 
@@ -48,23 +50,26 @@ Before applying anything, inspect the scripts and configs and adjust:
 - Package dependencies
 - Applications used by the configuration
 
-### 3. Install packages (optional)
+### 3. Install the packages you need
+
+> **🚫 `install.sh` is not for you. Do not run `./install.sh`.**
+>
+> It is hardcoded to my machine — my hardware, my AUR packages, my user account, and my default applications. Running it on your system would install dozens of packages you may not want, build `spotify-adblock` from source, patch `/etc/systemd/logind.conf`, and change your default applications.
+
+Instead, open [`install.sh`](install.sh) and read the `OFFICIAL_PACKAGES` and `AUR_PACKAGES` arrays. They are a useful reference for what the configs expect, but install only what you need:
 
 ```bash
-./install.sh
+# Official repo packages — pick a subset, not the whole list
+sudo pacman -S --needed hyprland waybar rofi kitty swaync hyprlock hyprpaper hypridle
+
+# AUR packages (needs yay, paru, or another AUR helper)
+yay -S --needed waybar-git clipvault rofi-calc peaclock
+
+# Nerd Font — required by Waybar, Kitty, and Rofi
+sudo pacman -S ttf-jetbrains-mono-nerd
 ```
 
-This script:
-
-- Updates the system with `pacman -Syu`
-- Installs the official repo packages listed in the script
-- Installs `yay` if needed, then installs the AUR packages
-- Builds and installs `spotify-adblock`
-- Configures power-key handling in `/etc/systemd/logind.conf`
-- Sets default applications for text, images, and video
-- Reloads Hyprland
-
-> **⚠️ Only run this after reading it.** It uses `sudo` and makes system-wide changes. The full package list is in [`install.sh`](install.sh).
+The full list is long and specific to my workflow — treat it as inspiration, not a requirement.
 
 ### 4. Deploy the configs (recommended)
 
@@ -146,39 +151,44 @@ To restart Waybar, Hyprpaper, and Hypridle after copying:
 
 ## 🐚 Shell Setup
 
-The shell configs live in `Config/zsh/` and `Config/fish/` and are deployed by `setup.sh`.
+The shell configs live in `Config/zsh/` and `Config/fish/` and are deployed by `setup.sh`. Both shells are optional — pick one.
+
+> `install_zsh.sh` is another personal helper: it hardcodes `~/Downloads/arch_hyprland`, expects `~/.config/zsh` to already exist, and runs `chsh`. Do not run it blindly — the manual steps below are safer.
 
 ### Zsh
 
 ```bash
-./install_zsh.sh
+sudo pacman -S zsh zsh-autosuggestions zsh-syntax-highlighting zsh-completions zsh-history-substring-search
+./setup.sh          # select "zsh" from the checklist
+echo 'source "$HOME/.config/zsh/.zshrc"' > ~/.zshrc
+chsh -s /bin/zsh
 ```
 
-This installs Zsh with autosuggestions, syntax highlighting, completions, and history substring search, points `~/.zshrc` at `~/.config/zsh/.zshrc`, and sets Zsh as your login shell.
-
-> The script assumes the repository is cloned at `~/Downloads/arch_hyprland`. Adjust the path if you cloned it somewhere else.
+This gives you Zsh with autosuggestions, syntax highlighting, completions, and history substring search, with `~/.zshrc` pointing at `~/.config/zsh/.zshrc`.
 
 ### Fish
 
 ```bash
-./install_fish.sh
+sudo pacman -S fish
+./setup.sh          # select "fish" from the checklist
+chsh -s /usr/bin/fish
 ```
 
-This installs Fish and sets it as your login shell. The Fish configuration is in `Config/fish/` and is deployed by `setup.sh`.
+The Fish configuration is in `Config/fish/` and is deployed by `setup.sh`.
 
-> Both scripts run `chsh` and change your login shell. Review them first, and reboot or log out and back in afterwards.
+> Both shells run `chsh` and change your login shell. Log out and back in (or reboot) afterwards.
 
 ---
 
 ## 🔤 Fonts (optional)
 
-`install.sh` installs the Nerd Fonts used by the configs. My Hyprlock setup also uses Apple's SF Pro, which can be installed separately:
+Install the Nerd Fonts used by the configs yourself (for example `sudo pacman -S ttf-jetbrains-mono-nerd`). My Hyprlock setup also uses Apple's SF Pro, which can be installed separately:
 
 ```bash
 ./install_apple-font.sh
 ```
 
-This downloads SF Pro from Apple and installs it to `~/.local/share/fonts`. It requires `7z` (`sudo pacman -S p7zip`).
+This downloads SF Pro from Apple and installs it to `~/.local/share/fonts`. It requires `7z` (`sudo pacman -S 7zip`).
 
 ---
 
@@ -187,12 +197,19 @@ This downloads SF Pro from Apple and installs it to `~/.local/share/fonts`. It r
 The `etc/` directory contains files that are **not** deployed by `setup.sh`:
 
 - `etc/environment` — Qt theme environment variable (`QT_QPA_PLATFORMTHEME=qt6ct`); copy it to `/etc/environment`
-- `etc/GIMP/` — GIMP 3.0/3.2 profiles; copy them into `~/.config/GIMP/`
 - `etc/Audio Presets/` — EasyEffects presets
 - `etc/sweather.py` — weather CLI used by the Waybar weather module; place it in your `PATH` (for example `~/.local/bin`)
-- `etc/lyricsync.py` — terminal lyrics synchronization tool
+- `etc/lyricsync.py` — terminal lyrics synchronization tool (uses the AI keys managed by `ai_api.sh`)
 - `etc/.peaclock/config` — peaclock configuration; copy it to `~/.peaclock/config`
-- `etc/Github_setup.txt` — my personal SSH/Git setup notes
+- `etc/Github_setup.txt` — my personal SSH/Git setup notes, not a template to follow
+
+Also in the repository root, `ai_api.sh` stores AI provider API keys in `~/.config/ai_api.env` (mode `600`) for the OCR and lyrics tools:
+
+```bash
+./ai_api.sh                  # add or replace a key
+./ai_api.sh --list           # show saved keys (masked)
+./ai_api.sh --switch groq    # change the active provider
+```
 
 > The Waybar weather module uses a hardcoded location in `Config/waybar/weather.sh`. Change it to your own city.
 

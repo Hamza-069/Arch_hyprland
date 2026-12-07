@@ -11,7 +11,9 @@
 # rebuilt, and ligatures/typographic punctuation are converted back to ASCII.
 #
 # Usage: ocr_paddle.sh [--keep] [--lang LANG] [-h]
-#   --keep        keep the capture + OCR output in /tmp/text_<timestamp>
+#   --keep        keep capture.png, text.txt, meta, processed.png when a retry
+#                 pass won, passes.json with every attempt, and any error log
+#                 in /tmp/text_<timestamp>
 #   --lang LANG   recognition language, e.g. en, sv, ch, japan (default: en)
 #
 # Environment:
@@ -56,7 +58,7 @@ cleanup() {
   [[ -n "$WORKDIR" && -d "$WORKDIR" ]] || return 0
   if [[ "$KEEP" == "true" ]]; then
     local dest="/tmp/text_$(date +%Y%m%d_%H%M%S)"
-    rm -f "$WORKDIR/ocr.log"
+    [[ -s "$WORKDIR/ocr.log" ]] || rm -f "$WORKDIR/ocr.log"
     if [[ -e "$dest" ]]; then dest="${dest}_$$"; fi
     mv "$WORKDIR" "$dest" 2>/dev/null || rm -rf "$WORKDIR"
   else
@@ -135,7 +137,9 @@ run_ocr() { # run_ocr <image>
   local start_ns
   start_ns=$(date +%s%N)
   OCR_IMAGE="$img" OCR_LANG="$LANG_OCR" OCR_START_NS="$start_ns" \
-    OCR_META="$WORKDIR/meta" "${cmd[@]}" >"$WORKDIR/text.txt" 2>"$WORKDIR/ocr.log" <<'PY' || rc=$?
+    OCR_META="$WORKDIR/meta" OCR_KEEP="$KEEP" "${cmd[@]}" \
+    >"$WORKDIR/text.txt" 2>"$WORKDIR/ocr.log" <<'PY' || rc=$?
+import json
 import os
 import re
 import statistics
@@ -314,6 +318,56 @@ def text_weight(texts):
     return sum(ch.isalnum() for text in (texts or ()) for ch in text)
 
 
+def mean_score(rows):
+    return statistics.fmean(r["score"] for r in rows) if rows else 0.0
+
+
+KEEP_DEBUG = os.environ.get("OCR_KEEP") == "true"
+WORKDIR = os.path.dirname(os.environ.get("OCR_META", ""))
+PASSES = []
+chosen_pass = 0
+processed_img = None
+
+
+def row_data(rows):
+    return [
+        {
+            "text": r["text"],
+            "score": round(float(r["score"]), 4),
+            "box": [
+                round(r["left"], 1),
+                round(r["top"], 1),
+                round(r["right"], 1),
+                round(r["bottom"], 1),
+            ],
+        }
+        for r in rows
+    ]
+
+
+def record_pass(name, texts, rows, image=None):
+    """Remember one OCR attempt; save its input image under --keep."""
+    entry = {
+        "name": name,
+        "texts": list(texts or ()),
+        "mean_score": round(mean_score(rows), 4),
+        "rows": row_data(rows),
+    }
+    if KEEP_DEBUG and WORKDIR and image is not None:
+        try:
+            filename = f"pass_{len(PASSES):02d}_{name}.png"
+            path = os.path.join(WORKDIR, filename)
+            if isinstance(image, Image.Image):
+                image.save(path)
+            else:
+                Image.fromarray(image).save(path)
+            entry["image"] = filename
+        except Exception:
+            pass
+    PASSES.append(entry)
+    return len(PASSES) - 1
+
+
 def better_result(alt_texts, texts):
     """Only replace when the retry recovered substantially more text."""
     return text_weight(alt_texts) >= max(2, text_weight(texts) + 2)
@@ -322,6 +376,7 @@ def better_result(alt_texts, texts):
 image_path = os.environ["OCR_IMAGE"]
 result = engine(image_path)
 texts, rows, groups = extract(result)
+chosen_pass = record_pass("original", texts, rows)
 
 # Low-res signs and tiny captures can come back empty or as a single digit.
 # For those only, try a contrast-stretched pass (and then 2x if still empty).
@@ -337,13 +392,98 @@ if text_weight(texts) <= 2:
         if auto_img is not None:
             alt_result = engine(auto_img)
             alt_texts, alt_rows, alt_groups = extract(alt_result)
+            idx = record_pass("autocontrast", alt_texts, alt_rows, auto_img)
             if better_result(alt_texts, texts):
                 result, texts, rows, groups = alt_result, alt_texts, alt_rows, alt_groups
+                chosen_pass, processed_img = idx, auto_img
         if not texts and up_img is not None:
             alt_result = engine(up_img)
             alt_texts, alt_rows, alt_groups = extract(alt_result)
+            idx = record_pass("upscale", alt_texts, alt_rows, up_img)
             if better_result(alt_texts, texts):
                 result, texts, rows, groups = alt_result, alt_texts, alt_rows, alt_groups
+                chosen_pass, processed_img = idx, up_img
+    except Exception:
+        pass
+
+# Short single-line captures of coloured signage are a weak spot: a clean
+# "SUSHI" can come back as "IASNS" when the crop includes a same-colour
+# underline or reflection, and the scores are too high for the retries above.
+# Isolate the dominant text colour, keep the tall glyph components (dropping
+# thin bars), crop to them and read that pass too.  Keep it when it loses at
+# most one character and scores clearly higher: a stray leading glyph can make
+# the raw pass look longer without actually being better.
+if (
+    groups is not None
+    and len(groups) == 1
+    and text_weight(texts) <= 24
+    and not looks_like_code([render(g) for g in groups])
+):
+    try:
+        import cv2
+        import numpy as np
+
+        with Image.open(image_path) as im:
+            rgb = np.asarray(im.convert("RGB"))
+        if rgb.shape[0] * rgb.shape[1] <= 400_000:
+            a = rgb.astype(np.int16)
+            r, g, b = a[:, :, 0], a[:, :, 1], a[:, :, 2]
+            chroma = np.maximum.reduce((
+                np.clip(r - np.maximum(g, b), 0, 255),
+                np.clip(g - np.maximum(r, b), 0, 255),
+                np.clip(b - np.maximum(r, g), 0, 255),
+            )).astype(np.uint8)
+            if int(chroma.max()) >= 80:
+                mask = cv2.threshold(
+                    chroma, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+                )[1]
+                count, _, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+                min_area = max(12, int(rgb.shape[0] * rgb.shape[1] * 0.0005))
+                comps = [
+                    s for s in stats[1:count]
+                    if s[4] >= min_area and s[3] >= 4 and s[2] >= 2
+                ]
+                if comps:
+                    tallest = max(int(s[3]) for s in comps)
+                    keep = [s for s in comps if s[3] >= tallest * 0.5]
+                    x0 = min(int(s[0]) for s in keep)
+                    y0 = min(int(s[1]) for s in keep)
+                    x1 = max(int(s[0] + s[2]) for s in keep)
+                    y1 = max(int(s[1] + s[3]) for s in keep)
+                    pad_x = int((x1 - x0) * 0.08)
+                    pad_y = int((y1 - y0) * 0.15)
+                    x0, y0 = max(0, x0 - pad_x), max(0, y0 - pad_y)
+                    x1 = min(chroma.shape[1], x1 + pad_x)
+                    y1 = min(chroma.shape[0], y1 + pad_y)
+                    crop = chroma[y0:y1, x0:x1]
+                    if crop.size:
+                        crop = cv2.resize(
+                            crop,
+                            (int(crop.shape[1] * 1.5), int(crop.shape[0] * 1.5)),
+                            interpolation=cv2.INTER_CUBIC,
+                        )
+                        crop_img = Image.fromarray(crop)
+                        alt_result = engine(cv2.cvtColor(crop, cv2.COLOR_GRAY2BGR))
+                        alt_texts, alt_rows, alt_groups = extract(alt_result)
+                        idx = record_pass(
+                            "chroma-glyphs", alt_texts, alt_rows, crop_img
+                        )
+                        alt_weight = text_weight(alt_texts)
+                        lost = max(0, text_weight(texts) - alt_weight)
+                        if (
+                            alt_rows
+                            and alt_weight >= 2
+                            and lost <= 1
+                            and mean_score(alt_rows)
+                            >= mean_score(rows) + 0.02 + 0.03 * lost
+                        ):
+                            result, texts, rows, groups = (
+                                alt_result,
+                                alt_texts,
+                                alt_rows,
+                                alt_groups,
+                            )
+                            chosen_pass, processed_img = idx, crop_img
     except Exception:
         pass
 
@@ -373,11 +513,13 @@ if code_mode and groups is not None and needs_contrast:
             alt_lines = (
                 [render(g) for g in alt_groups] if alt_groups is not None else alt_texts
             )
+            idx = record_pass("autocontrast-code", alt_texts, alt_rows, alt_img)
             if alt_groups is not None and len(alt_lines) >= len(lines) and (
                 code_quality(alt_groups) > code_quality(groups)
             ):
                 result, texts, rows, groups = alt_result, alt_texts, alt_rows, alt_groups
                 lines = alt_lines
+                chosen_pass, processed_img = idx, alt_img
     except Exception:
         pass
 
@@ -442,6 +584,39 @@ if lines:
 wall = (time.time_ns() - started_ns) / 1e9
 with open(os.environ["OCR_META"], "w", encoding="utf-8") as fh:
     fh.write(f"{len(lines)}\n{wall:.1f}\n{int(code_mode)}\n")
+
+# --keep debug bundle: the exact image sent to the winning OCR pass plus a
+# report of every attempt, its boxes/scores and why it was or was not chosen.
+if KEEP_DEBUG and WORKDIR:
+    try:
+        with Image.open(image_path) as im:
+            width, height = im.size
+        if processed_img is not None:
+            path = os.path.join(WORKDIR, "processed.png")
+            if isinstance(processed_img, Image.Image):
+                processed_img.save(path)
+            else:
+                Image.fromarray(processed_img).save(path)
+        report = {
+            "capture": "capture.png",
+            "width": width,
+            "height": height,
+            "lang": lang,
+            "params": params,
+            "elapsed_seconds": round(wall, 2),
+            "code_mode": bool(code_mode),
+            "chosen": PASSES[chosen_pass]["name"] if PASSES else None,
+            "lines": lines,
+            "rows": row_data(rows),
+            "passes": [
+                {**entry, "selected": i == chosen_pass}
+                for i, entry in enumerate(PASSES)
+            ],
+        }
+        with open(os.path.join(WORKDIR, "passes.json"), "w", encoding="utf-8") as fh:
+            json.dump(report, fh, indent=2, ensure_ascii=False)
+    except Exception:
+        pass
 PY
 
   if ((rc != 0)); then
