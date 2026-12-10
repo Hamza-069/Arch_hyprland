@@ -85,7 +85,7 @@ Options:
 
 Checklist controls:
   up/down, k/j      Move
-  space, enter      Toggle selection / activate Confirm all
+  space, enter      Toggle selection / confirm selection
   a / n             Select all / none
   q / esc           Quit without changes
 
@@ -238,7 +238,7 @@ draw_menu() {
 
   printf '\e[K\n'
 
-  local action="Confirm all — deploy $selected config(s)"
+  local action="Confirm selection — deploy $selected config(s)"
   if ((cursor == total)); then
     printf '\e[K  %s\n' "${REVERSE}${BOLD}  $action  ${RESET}"
   else
@@ -265,7 +265,7 @@ tui_select() {
 
   CHOSEN=()
   for name in "${CONFIG_DIRS[@]}"; do
-    CHOSEN[$name]=1
+    CHOSEN[$name]=0
   done
   MENU_MESSAGE=""
 
