@@ -2201,6 +2201,14 @@ class Ui:
         ("rel+snap", {"release", "snapshot"}),
         ("all", None),
     )
+    C_ACCENT = 1
+    C_WARN = 2
+    C_ERROR = 3
+    C_OK = 4
+    C_MUTED = 5
+    C_RUST = 6
+    C_SELECTED = 7
+    C_HEADER = 8
 
     def __init__(self, screen, opts: Options) -> None:
         import curses
@@ -2224,9 +2232,55 @@ class Ui:
         self.result: LaunchTarget | None = None
         self.running = True
         self.logs: list[str] = []
+        self.about_visible = False
+        self.details_visible = False
+        self.repeat_key: int | None = None
+        self.repeat_time = 0.0
+        self.repeat_delay = 0.5
+        self.repeat_interval = 0.08
         self._default_version = read_properties(
             opts.tlauncher_dir / "legacy.properties"
         ).get("login.version", "")
+        encoding = (getattr(sys.stdout, "encoding", "") or "").lower()
+        self.unicode = "utf" in encoding
+        if self.unicode:
+            self.g = {
+                "tl": "╭",
+                "tr": "╮",
+                "bl": "╰",
+                "br": "╯",
+                "h": "─",
+                "v": "│",
+                "selected": "▸",
+                "up": "↑",
+                "down": "↓",
+                "full": "█",
+                "empty": "░",
+                "dot": "●",
+                "diamond": "◆",
+                "ring": "○",
+                "mid": "·",
+                "ellipsis": "…",
+            }
+        else:
+            self.g = {
+                "tl": "+",
+                "tr": "+",
+                "bl": "+",
+                "br": "+",
+                "h": "-",
+                "v": "|",
+                "selected": ">",
+                "up": "^",
+                "down": "v",
+                "full": "#",
+                "empty": "-",
+                "dot": "*",
+                "diamond": "*",
+                "ring": "o",
+                "mid": "-",
+                "ellipsis": "~",
+            }
         self._init_colors()
 
         cached = read_manifest_cache()
@@ -2245,11 +2299,18 @@ class Ui:
         try:
             curses.start_color()
             curses.use_default_colors()
-            curses.init_pair(1, curses.COLOR_CYAN, -1)
-            curses.init_pair(2, curses.COLOR_YELLOW, -1)
-            curses.init_pair(3, curses.COLOR_RED, -1)
-            curses.init_pair(4, curses.COLOR_GREEN, -1)
-            curses.init_pair(5, curses.COLOR_BLUE, -1)
+            curses.init_pair(self.C_ACCENT, curses.COLOR_CYAN, -1)
+            curses.init_pair(self.C_WARN, curses.COLOR_YELLOW, -1)
+            curses.init_pair(self.C_ERROR, curses.COLOR_RED, -1)
+            curses.init_pair(self.C_OK, curses.COLOR_GREEN, -1)
+            curses.init_pair(self.C_MUTED, curses.COLOR_WHITE, -1)
+            curses.init_pair(self.C_RUST, curses.COLOR_MAGENTA, -1)
+            curses.init_pair(
+                self.C_SELECTED, curses.COLOR_BLACK, curses.COLOR_CYAN
+            )
+            curses.init_pair(
+                self.C_HEADER, curses.COLOR_WHITE, curses.COLOR_BLUE
+            )
         except curses.error:
             pass
 
@@ -2302,6 +2363,11 @@ class Ui:
         items.sort(
             key=lambda item: (item.release_time, item.id.lower()), reverse=True
         )
+        query = self.filter_text.lower().strip()
+        if query:
+            items = [
+                item for item in items if query in item.id.lower()
+            ]
         self.installed = items
 
         ids = [item.id for item in items]
@@ -2543,6 +2609,126 @@ class Ui:
         except self.curses.error:
             pass
 
+    def _put(
+        self,
+        y: int,
+        x: int,
+        text: str,
+        attr: int = 0,
+        limit: int | None = None,
+    ) -> None:
+        height, cols = self._size()
+        if y < 0 or y >= height or x < 0 or x >= cols or not text:
+            return
+        max_len = cols - x
+        if y == height - 1:
+            max_len -= 1
+        if limit is not None:
+            max_len = min(max_len, limit)
+        if max_len <= 0:
+            return
+        try:
+            self.screen.addnstr(y, x, text, max_len, attr)
+        except self.curses.error:
+            pass
+
+    def _segments(
+        self,
+        y: int,
+        x: int,
+        segments: list[tuple[str, int]],
+        width: int,
+    ) -> int:
+        _, cols = self._size()
+        cursor = x
+        end = min(x + max(0, width), cols)
+        for text, attr in segments:
+            if not text or cursor >= end:
+                continue
+            available = end - cursor
+            self._put(y, cursor, text, attr, available)
+            cursor += min(len(text), available)
+        return cursor
+
+    def _draw_header(self, left: str, right: str) -> None:
+        curses = self.curses
+        _, cols = self._size()
+        attr = self.attr(self.C_HEADER, curses.A_BOLD)
+        self._fill(0, 0, cols, attr)
+        self._put(0, 0, left, attr, cols)
+        if right:
+            x = cols - len(right) - 1
+            if x > len(left):
+                self._put(0, x, right, attr, cols - x)
+
+    def _draw_frame(
+        self,
+        x: int,
+        y: int,
+        width: int,
+        height: int,
+        title: str,
+        focused: bool,
+    ) -> None:
+        curses = self.curses
+        if width < 4 or height < 3:
+            return
+        g = self.g
+        color = self.C_ACCENT if focused else self.C_MUTED
+        attr = self.attr(color, curses.A_BOLD if focused else curses.A_DIM)
+        self._put(y, x, g["tl"] + g["h"] * (width - 2) + g["tr"], attr, width)
+        for row in range(y + 1, y + height - 1):
+            self._put(row, x, g["v"], attr)
+            self._put(row, x + width - 1, g["v"], attr)
+        self._put(
+            y + height - 1,
+            x,
+            g["bl"] + g["h"] * (width - 2) + g["br"],
+            attr,
+            width,
+        )
+        if title and width > 8:
+            prefix = g["diamond"] + " " if focused else ""
+            text = f" {prefix}{title} "
+            self._put(
+                y,
+                x + 2,
+                text,
+                self.attr(color, curses.A_BOLD),
+                width - 4,
+            )
+
+    def _type_attr(self, kind: str) -> int:
+        curses = self.curses
+        if kind == "release":
+            return self.attr(self.C_OK, curses.A_BOLD)
+        if kind in ("snapshot", "snap"):
+            return self.attr(self.C_WARN, curses.A_BOLD)
+        if kind in ("modified", "rust"):
+            return self.attr(self.C_RUST, curses.A_BOLD)
+        return self.attr(self.C_MUTED)
+
+    def _draw_hint(self, items: list[tuple[str, str]]) -> None:
+        curses = self.curses
+        height, cols = self._size()
+        key_attr = self.attr(self.C_ACCENT, curses.A_BOLD)
+        text_attr = self.attr(self.C_MUTED, curses.A_DIM)
+        segments: list[tuple[str, int]] = []
+        width = 0
+        limit = cols - 2
+        for number, (key, label) in enumerate(items):
+            piece = f"{key} {label}"
+            needed = len(piece) + (2 if number else 0)
+            if width + needed > limit:
+                break
+            if number:
+                segments.append(("  ", text_attr))
+                width += 2
+            segments.append((key, key_attr))
+            segments.append((f" {label}", text_attr))
+            width += len(piece)
+        self._segments(height - 1, 1, segments, limit)
+
     def _draw_list(
         self,
         x: int,
@@ -2552,9 +2738,10 @@ class Ui:
         items: list,
         selected_id: str,
         focused: bool,
-        formatter: Callable[[object], str],
+        formatter: Callable[[object], list[tuple[str, int]]],
     ) -> None:
-        if height <= 0:
+        curses = self.curses
+        if height <= 0 or width <= 2:
             return
 
         pane = 0 if items is self.installed else 1
@@ -2573,15 +2760,36 @@ class Ui:
                     offset = selected_index - height + 1
                 self.offsets[pane] = offset
 
+        inner_x = x + 1
+        inner_width = width - 2
         if not items:
             if pane == 0:
                 message = "No versions installed"
+                sub = "Tab to browse available versions"
             elif self.manifest_error and not self.manifest:
-                message = "Version list unavailable - press r"
+                message = "Version list unavailable"
+                sub = "press r to retry"
             else:
-                message = "Loading version list..." if self.manifest_loading else "No matches"
-
-            self._add(y, x + 2, message, self.attr(5, self.curses.A_DIM), width - 2)
+                message = (
+                    "Loading versions" if self.manifest_loading else "No matches"
+                )
+                sub = "" if self.manifest_loading else "press / to change the filter"
+            row = y + max(0, (height - 2) // 2)
+            self._put(
+                row,
+                inner_x + max(0, (inner_width - len(message)) // 2),
+                message,
+                self.attr(self.C_MUTED, curses.A_DIM),
+                inner_width,
+            )
+            if sub and height >= 4:
+                self._put(
+                    row + 1,
+                    inner_x + max(0, (inner_width - len(sub)) // 2),
+                    sub,
+                    self.attr(self.C_MUTED, curses.A_DIM),
+                    inner_width,
+                )
             return
 
         for row in range(height):
@@ -2589,35 +2797,187 @@ class Ui:
             if index >= len(items):
                 break
             item = items[index]
-            text = formatter(item)
+            segments = formatter(item)
             is_selected = index == selected_index
-            attr = 0
+            y_row = y + row
+            plain_len = 2 + sum(len(text) for text, _ in segments)
+            truncated = plain_len > inner_width
+            text_width = inner_width - 1 if truncated else inner_width
+            ellipsis_attr = self.attr(self.C_MUTED, curses.A_DIM)
+            if is_selected and focused:
+                attr = self.attr(self.C_SELECTED, curses.A_BOLD)
+                self._fill(y_row, inner_x, inner_width, attr)
+                text = self.g["selected"] + " " + "".join(
+                    text for text, _ in segments
+                )
+                if truncated:
+                    text = text[: max(0, inner_width - 1)] + self.g["ellipsis"]
+                self._put(y_row, inner_x, text, attr, inner_width)
+                continue
             if is_selected:
-                if focused:
-                    attr = self.curses.A_REVERSE | self.curses.A_BOLD
-                else:
-                    attr = self.attr(1, self.curses.A_DIM)
-            self._fill(y + row, x, width, attr)
-            self._add(y + row, x, " " + text, attr, width)
+                marker = self.attr(self.C_ACCENT, curses.A_BOLD)
+                rest = [(text, attr | curses.A_BOLD) for text, attr in segments]
+                self._segments(
+                    y_row,
+                    inner_x,
+                    [(self.g["selected"] + " ", marker)] + rest,
+                    text_width,
+                )
+            else:
+                self._segments(
+                    y_row,
+                    inner_x,
+                    [("  ", 0)] + segments,
+                    text_width,
+                )
+            if truncated:
+                self._put(
+                    y_row,
+                    inner_x + inner_width - 1,
+                    self.g["ellipsis"],
+                    ellipsis_attr,
+                )
 
+        indicator = self.attr(
+            self.C_ACCENT if focused else self.C_MUTED,
+            curses.A_BOLD if focused else curses.A_DIM,
+        )
         if offset > 0:
-            self._add(y, x + width - 2, "^", self.attr(5))
+            self._put(y - 1, x + width - 2, self.g["up"], indicator)
         if offset + height < len(items):
-            self._add(y + height - 1, x + width - 2, "v", self.attr(5))
+            self._put(y + height, x + width - 2, self.g["down"], indicator)
 
-    def formatter_installed(self, item: InstalledItem) -> str:
+    def formatter_installed(self, item: InstalledItem) -> list[tuple[str, int]]:
+        curses = self.curses
         if item.kind == "horizon":
-            suffix = "" if item.prepared else "  *"
-            return f"Horizon {item.tag}  rust  {item.java_label}{suffix}"
-        java = item.java_label
-        if item.component and not item.java_ok:
-            java += " *"
-        return f"{item.id}  {item.type}  {java}"
+            if item.prepared:
+                state = (
+                    self.g["dot"] + " prepared",
+                    self.attr(self.C_OK, curses.A_BOLD),
+                )
+            else:
+                state = (
+                    self.g["ring"] + " not prepared",
+                    self.attr(self.C_ERROR, curses.A_BOLD),
+                )
+            return [
+                ("Horizon ", self.attr(self.C_MUTED)),
+                (item.tag or "", curses.A_BOLD),
+                ("  ", 0),
+                ("rust", self._type_attr("rust")),
+                ("  ", 0),
+                state,
+            ]
+        if item.component and item.java_ok:
+            java_attr = self.attr(self.C_OK, curses.A_BOLD)
+        elif item.component:
+            java_attr = self.attr(self.C_ERROR, curses.A_BOLD)
+        else:
+            java_attr = self.attr(self.C_MUTED)
+        name = item.id
+        if self._default_version and item.id == self._default_version:
+            name += "  (default)"
+        return [
+            (name, curses.A_BOLD),
+            ("  ", 0),
+            (item.type, self._type_attr(item.type)),
+            ("  ", 0),
+            (item.java_label, java_attr),
+        ]
 
-    def formatter_remote(self, item: RemoteItem) -> str:
+    def formatter_remote(self, item: RemoteItem) -> list[tuple[str, int]]:
+        curses = self.curses
         entry = item.entry
         kind = "snap" if entry.type == "snapshot" else entry.type
-        return f"{entry.id}  {entry.release_time[:10]}  {kind}"
+        return [
+            (entry.id, curses.A_BOLD),
+            ("  ", 0),
+            (entry.release_time[:10], self.attr(self.C_MUTED, curses.A_DIM)),
+            ("  ", 0),
+            (kind, self._type_attr(entry.type)),
+        ]
+
+    def _header_right(self, cols: int, left: str) -> str:
+        mode = self.TYPE_MODES[self.type_mode][0]
+        g = self.g
+        candidates = [
+            f"{g['dot']} offline  {self.opts.name}  {mode}",
+            f"{self.opts.name}  {mode}",
+            mode,
+        ]
+        for text in candidates:
+            if len(text) <= cols - len(left) - 3:
+                return text
+        return ""
+
+    def _detail_segments(self) -> list[tuple[str, int]]:
+        curses = self.curses
+        g = self.g
+        muted = self.attr(self.C_MUTED)
+        if self.focus == 0:
+            item = self.selected_installed()
+            if not item:
+                return []
+            if item.kind == "horizon":
+                if item.prepared:
+                    state = (
+                        g["dot"] + " prepared",
+                        self.attr(self.C_OK, curses.A_BOLD),
+                    )
+                else:
+                    state = (
+                        g["ring"] + " not prepared",
+                        self.attr(self.C_ERROR, curses.A_BOLD),
+                    )
+                segments = [
+                    (g["diamond"] + " ", self.attr(self.C_RUST, curses.A_BOLD)),
+                    ("Horizon ", muted),
+                    (item.tag or "", curses.A_BOLD),
+                    ("  ", 0),
+                    ("Rust Edition", self._type_attr("rust")),
+                    ("  ", 0),
+                    state,
+                ]
+                if not item.prepared:
+                    segments.append(
+                        ("  prepare with horizon-tui", self.attr(self.C_WARN))
+                    )
+                return segments
+            missing = bool(item.component and not item.java_ok)
+            java = item.component or "system Java"
+            if missing:
+                java += " missing - Enter to download"
+            if missing:
+                java_attr = self.attr(self.C_ERROR, curses.A_BOLD)
+            elif item.component:
+                java_attr = self.attr(self.C_OK, curses.A_BOLD)
+            else:
+                java_attr = muted
+            return [
+                (
+                    g["dot"] + " ",
+                    self.attr(
+                        self.C_ERROR if missing else self.C_OK, curses.A_BOLD
+                    ),
+                ),
+                (item.id, curses.A_BOLD),
+                ("  ", 0),
+                (item.type, self._type_attr(item.type)),
+                ("  ", 0),
+                (java, java_attr),
+            ]
+        item = self.selected_remote()
+        if not item:
+            return []
+        entry = item.entry
+        return [
+            (g["dot"] + " ", self.attr(self.C_ACCENT, curses.A_BOLD)),
+            (entry.id, curses.A_BOLD),
+            ("  ", 0),
+            (entry.type, self._type_attr(entry.type)),
+            ("  ", 0),
+            (f"released {entry.release_time[:10]}", muted),
+        ]
 
     def render(self) -> None:
         curses = self.curses
@@ -2628,7 +2988,7 @@ class Ui:
                 0,
                 0,
                 f"{APP}: terminal too small (need at least 50x12)",
-                self.attr(3, curses.A_BOLD),
+                self.attr(self.C_ERROR, curses.A_BOLD),
                 cols,
             )
             try:
@@ -2637,41 +2997,32 @@ class Ui:
                 pass
             return
 
-        title = f" {APP} {VERSION} "
-        self._add(0, 0, title, curses.A_BOLD | self.attr(1), cols)
-        account = f"account: {self.opts.name}"
         mode = self.TYPE_MODES[self.type_mode][0]
-        right = f"{account}   type: {mode}"
-        self._add(0, max(len(title) + 1, cols - len(right) - 1), right, self.attr(1), cols)
+        left = f" {APP}  {VERSION} "
+        self._draw_header(left, self._header_right(cols, left))
 
+        usable = cols - 1
         list_top = 2
-        list_bottom = height - 4
-        list_height = max(1, list_bottom - list_top)
-        left_width = max(28, min(cols - 30, int(cols * 0.46)))
-        divider = left_width
-        right_x = divider + 1
-        right_width = cols - right_x
+        pane_bottom = height - 5
+        list_height = max(1, pane_bottom - list_top)
+        pane_height = list_height + 2
+        left_width = max(22, min(usable - 24, int(usable * 0.46)))
+        right_x = left_width + 1
+        right_width = max(12, usable - right_x)
 
         installed_title = f"Installed ({len(self.installed)})"
-        remote_title = f"Available - {self.TYPE_MODES[self.type_mode][0]} ({len(self.remote)})"
+        remote_title = f"Available ({len(self.remote)})"
         if self.filter_text:
-            installed_title += f"  filter: {self.filter_text}"
-            remote_title += f"  filter: {self.filter_text}"
-        self._add(
-            1,
-            0,
-            installed_title,
-            curses.A_BOLD | (self.attr(4) if self.focus == 0 else 0),
-            left_width,
-        )
-        self._add(
-            1,
-            right_x,
-            remote_title,
-            curses.A_BOLD | (self.attr(4) if self.focus == 1 else 0),
-            right_width,
-        )
+            suffix = f"  /{self.filter_text}"
+            installed_title += suffix
+            remote_title += suffix
 
+        self._draw_frame(
+            0, 1, left_width, pane_height, installed_title, self.focus == 0
+        )
+        self._draw_frame(
+            right_x, 1, right_width, pane_height, remote_title, self.focus == 1
+        )
         self._draw_list(
             0,
             list_top,
@@ -2693,30 +3044,17 @@ class Ui:
             self.formatter_remote,
         )
 
-        for row in range(list_top, list_bottom):
-            self._add(row, divider, "|", self.attr(5, curses.A_DIM), 2)
-
-        detail = ""
-        if self.focus == 0:
-            item = self.selected_installed()
-            if item:
-                if item.kind == "horizon":
-                    detail = f"Horizon {item.tag}  -  Rust Edition  -  "
-                    detail += "prepared" if item.prepared else "not prepared"
-                    if not item.prepared:
-                        detail += " (run horizon-tui to prepare)"
-                else:
-                    java = item.component or "system Java"
-                    if item.component and not item.java_ok:
-                        java += " (missing - Enter to download)"
-                    detail = f"{item.id}  -  {item.type}  -  {java}"
-        else:
-            item = self.selected_remote()
-            if item:
-                entry = item.entry
-                detail = f"{entry.id}  -  {entry.type}  -  released {entry.release_time[:10]}"
-
-        self._add(height - 4, 0, detail, self.attr(1), cols)
+        detail = self._detail_segments()
+        used = self._segments(height - 4, 1, detail, cols - 2)
+        action = "Enter to play" if self.focus == 0 else "Enter to install"
+        action_x = cols - len(action) - 2
+        if detail and action_x > used + 4:
+            self._put(
+                height - 4,
+                action_x,
+                action,
+                self.attr(self.C_ACCENT, curses.A_BOLD),
+            )
 
         task = self.task
         if task:
@@ -2729,40 +3067,97 @@ class Ui:
                 fraction = min(1.0, bytes_done / total_bytes)
             else:
                 fraction = (done / total) if total else 0.0
-            bar_width = max(10, min(32, cols - 55))
+            label = str(task.get("label") or "Working")
+            counts = f" {done}/{total}" if total else ""
+            suffix = f"  {fraction * 100:3.0f}%{counts}"
+            prefix = f"{label}  "
+            bar_width = max(6, min(28, cols - 3 - len(prefix) - len(suffix)))
             filled = int(fraction * bar_width)
-            bar = "#" * filled + "-" * (bar_width - filled)
+            bar = self.g["full"] * filled + self.g["empty"] * (
+                bar_width - filled
+            )
+            self._segments(
+                height - 3,
+                1,
+                [
+                    (prefix, self.attr(self.C_ACCENT, curses.A_BOLD)),
+                    (bar, self.attr(self.C_ACCENT, curses.A_BOLD)),
+                    (suffix, self.attr(self.C_MUTED, curses.A_DIM)),
+                ],
+                cols - 2,
+            )
             current = str(progress.get("current") or "")
-            text = f"{task['label']}: [{bar}] {fraction * 100:3.0f}%  {done}/{total}"
-            self._add(height - 3, 0, text, self.attr(2), cols)
             if current:
-                self._add(height - 2, 0, f"  {current}", self.attr(5, curses.A_DIM), cols)
+                self._put(
+                    height - 2,
+                    1,
+                    self.g["ellipsis"] + " " + current,
+                    self.attr(self.C_MUTED, curses.A_DIM),
+                    cols - 2,
+                )
         else:
             status = self.status
             if not status and self.logs:
                 status = self.logs[-1]
             if status:
-                self._add(
-                    height - 3,
-                    0,
-                    status,
-                    self.attr(2 if "rror" not in status else 3),
-                    cols,
+                lowered = status.lower()
+                bad = any(
+                    word in lowered
+                    for word in (
+                        "error",
+                        "cannot",
+                        "failed",
+                        "missing",
+                        "unavailable",
+                    )
                 )
+                dot = self.g["ring"] if bad else self.g["dot"]
+                self._segments(
+                    height - 3,
+                    1,
+                    [
+                        (
+                            dot + " ",
+                            self.attr(
+                                self.C_ERROR if bad else self.C_OK,
+                                curses.A_BOLD,
+                            ),
+                        ),
+                        (status, curses.A_BOLD),
+                    ],
+                    cols - 2,
+                )
+            self._put(
+                height - 2,
+                0,
+                self.g["h"] * usable,
+                self.attr(self.C_MUTED, curses.A_DIM),
+                usable,
+            )
 
         if task:
-            hint = "Installing... please wait"
+            hint_items = [("Please wait", "for the current task to finish")]
         elif self.focus == 0:
-            hint = (
-                "c settings  Tab pane  Up/Down move  Enter play  r refresh  "
-                "s types  / filter  ? help  q quit"
-            )
+            hint_items = [
+                ("Tab", "pane"),
+                (self.g["up"] + self.g["down"], "move"),
+                ("Enter", "play"),
+                ("c", "settings"),
+                ("/", "filter"),
+                ("?", "help"),
+                ("q", "quit"),
+            ]
         else:
-            hint = (
-                "c settings  Tab pane  Up/Down move  Enter install  i install  "
-                "r refresh  s types  / filter  ? help  q quit"
-            )
-        self._add(height - 1, 0, hint, curses.A_BOLD | self.attr(5), cols)
+            hint_items = [
+                ("Tab", "pane"),
+                (self.g["up"] + self.g["down"], "move"),
+                ("Enter", "install"),
+                ("c", "settings"),
+                ("/", "filter"),
+                ("?", "help"),
+                ("q", "quit"),
+            ]
+        self._draw_hint(hint_items)
 
         try:
             self.screen.refresh()
@@ -2788,30 +3183,53 @@ class Ui:
     ) -> tuple[int, int, int, int]:
         curses = self.curses
         height, cols = self._size()
+        g = self.g
         inner = list(lines)
+        self.screen.clear()
+        for row in range(height):
+            self._fill(row, 0, cols, 0)
         width = min(
-            max([len(title) + 4] + [len(line) + 4 for line in inner] + [44]),
-            max(20, cols - 4),
+            max([len(title) + 6] + [len(line) + 6 for line in inner] + [46]),
+            max(20, cols - 2),
         )
         box_height = min(len(inner) + 4, height - 2)
         y = max(0, (height - box_height) // 2)
         x = max(0, (cols - width) // 2)
-        self._fill(y, x, width, self.attr(5))
-        for row in range(box_height):
-            try:
-                self.screen.addstr(y + row, x, " " * width, self.attr(5))
-            except curses.error:
-                pass
-        self._add(y, x, "+" + "-" * (width - 2) + "+", self.attr(1, curses.A_BOLD))
-        self._add(
+        frame_attr = self.attr(self.C_ACCENT, curses.A_BOLD)
+        for row in range(y + 1, y + box_height - 1):
+            self._fill(row, x + 1, width - 2, 0)
+        self._put(
+            y,
+            x,
+            g["tl"] + g["h"] * (width - 2) + g["tr"],
+            frame_attr,
+            width,
+        )
+        for row in range(y + 1, y + box_height - 1):
+            self._put(row, x, g["v"], frame_attr)
+            self._put(row, x + width - 1, g["v"], frame_attr)
+        self._put(
+            y + box_height - 1,
+            x,
+            g["bl"] + g["h"] * (width - 2) + g["br"],
+            frame_attr,
+            width,
+        )
+        self._put(
             y,
             x + 2,
             f" {title} ",
-            self.attr(3 if error else 1, curses.A_BOLD),
+            self.attr(self.C_ERROR if error else self.C_ACCENT, curses.A_BOLD),
+            width - 4,
         )
         for index, line in enumerate(inner[: box_height - 4]):
-            self._add(y + 2 + index, x + 2, line, self.attr(3 if error else 0), width - 4)
-        self._add(y + box_height - 1, x, "+" + "-" * (width - 2) + "+", self.attr(1))
+            self._put(
+                y + 2 + index,
+                x + 2,
+                line,
+                self.attr(self.C_ERROR if error else 0),
+                width - 4,
+            )
         return y, x, box_height, width
 
     def message(self, title: str, lines: list[str], error: bool = False) -> None:
@@ -2820,11 +3238,11 @@ class Ui:
         try:
             y, x, box_height, width = self._dialog_frame(title, lines, error=error)
             prompt = "press any key"
-            self._add(
+            self._put(
                 y + box_height - 2,
                 x + max(2, (width - len(prompt)) // 2),
                 prompt,
-                self.attr(5, curses.A_DIM),
+                self.attr(self.C_MUTED, curses.A_DIM),
                 width - 2,
             )
             self.screen.refresh()
@@ -2841,11 +3259,11 @@ class Ui:
         try:
             y, x, box_height, width = self._dialog_frame(title, lines)
             prompt = "[y] yes    [n] no"
-            self._add(
+            self._put(
                 y + box_height - 2,
                 x + max(2, (width - len(prompt)) // 2),
                 prompt,
-                self.attr(1, curses.A_BOLD),
+                self.attr(self.C_ACCENT, curses.A_BOLD),
                 width - 2,
             )
             self.screen.refresh()
@@ -2858,9 +3276,28 @@ class Ui:
         finally:
             self.screen.timeout(120)
 
-    def prompt_filter(self) -> None:
+    def _input_bar(self, label: str, text: str, hint: str) -> None:
         curses = self.curses
         height, cols = self._size()
+        attr = self.attr(self.C_HEADER, curses.A_BOLD)
+        self._fill(height - 1, 0, cols, attr)
+        left = f" {label}: {text}"
+        self._put(height - 1, 0, left, attr, cols)
+        if len(left) + len(hint) + 3 < cols:
+            self._put(
+                height - 1,
+                cols - len(hint) - 1,
+                hint,
+                attr,
+                cols,
+            )
+        try:
+            self.screen.move(height - 1, min(len(left), cols - 1))
+        except curses.error:
+            pass
+
+    def prompt_filter(self) -> None:
+        curses = self.curses
         self.screen.timeout(-1)
         text = self.filter_text
         try:
@@ -2869,22 +3306,25 @@ class Ui:
             except curses.error:
                 pass
             while True:
-                self._fill(height - 1, 0, cols, self.attr(5))
-                label = f"Filter (empty = none): {text}"
-                self._add(height - 1, 0, label, self.attr(1), cols)
+                self._input_bar("Filter", text, "Enter apply  Esc cancel")
                 self.screen.refresh()
                 key = self.screen.getch()
-                if key in (10, 13):
+                if key in (10, 13, curses.KEY_ENTER):
                     self.filter_text = text.strip()
                     break
                 if key == 27:
                     break
                 if key in (curses.KEY_BACKSPACE, 127, 8):
                     text = text[:-1]
+                elif key == 21:
+                    text = ""
                 elif 32 <= key < 127:
                     text += chr(key)
+            self.refresh_installed()
             self.refresh_remote()
+            self.selection[0] = self.installed[0].id if self.installed else ""
             self.selection[1] = self.remote[0].entry.id if self.remote else ""
+            self.offsets[0] = 0
             self.offsets[1] = 0
         finally:
             try:
@@ -2897,23 +3337,94 @@ class Ui:
         self.message(
             "Help",
             [
-                "Tab / Left / Right   switch pane",
-                "Up / Down          move selection",
-                "PgUp / PgDn        move one page",
-                "Home / End         first / last",
-                "Enter              play (installed) or install (available)",
-                "i                  install selected available version",
-                "r                  refresh installed + Mojang version lists",
-                "s                  cycle: releases / +snapshots / all",
-                "/                  filter version names",
-                "c                  settings (memory, resolution, installer)",
-                "Esc / q            quit",
+                "Navigation",
+                "  Tab / Left / Right   switch pane",
+                "  Up / Down            move selection",
+                "  PgUp / PgDn          move one page",
+                "  Home / End           first / last",
+                "",
+                "Actions",
+                "  Enter                play (installed) or install (available)",
+                "  i                    install selected available version",
+                "  r                    refresh installed + Mojang version lists",
+                "  s                    cycle: releases / +snapshots / all",
+                "  /                    filter version names",
+                "  c                    settings (memory, resolution, installer)",
+                "  Esc / q              quit",
                 "",
                 "Launching is fully offline. Installing needs internet.",
                 "Horizon (Rust Edition) builds are listed too; install/update",
                 "them with horizon-tui, then launch them here.",
             ],
         )
+
+    def about(self) -> None:
+        import platform as _platform
+
+        lines = [
+            f"{APP}  {VERSION}",
+            "Offline Minecraft launcher (Java Edition + Horizon).",
+            "",
+            f"Python  {_platform.python_version()}",
+            f"Platform  {_platform.system()} {_platform.release()} ({_platform.machine()})",
+            f"Minecraft dir  {self.opts.mc_dir}",
+            f"Legacy Launcher  {self.opts.tlauncher_dir}",
+            f"Game dir       {self.opts.game_dir}",
+            f"Settings       {settings_path()}",
+            "",
+            "Launching never contacts the network.",
+            "Installing a version or Java runtime needs internet.",
+            "Horizon (Rust Edition) builds are managed by horizon-tui.",
+        ]
+        self.message("About", lines)
+
+    def version_details(self) -> None:
+        curses = self.curses
+        lines: list[str] = []
+        if self.focus == 0:
+            item = self.selected_installed()
+            if not item:
+                return
+            lines.append(f"Selected: {item.id}")
+            if item.kind == "horizon":
+                lines.append("Kind: Rust Edition (Horizon)")
+                lines.append(f"Tag: {item.tag or ''}")
+                lines.append(f"Released: {item.release_time}")
+                lines.append(
+                    f"State: {'prepared' if item.prepared else 'not prepared'}"
+                )
+                if not item.prepared:
+                    lines.append("")
+                    lines.append("Run horizon-tui, select this build and press Prepare.")
+            else:
+                lines.append("Kind: Java Edition")
+                lines.append(f"Type: {item.type}")
+                lines.append(f"Released: {item.release_time}")
+                component = item.component or "system Java"
+                lines.append(f"Java runtime: {component}  ({item.java_label})")
+                if item.component and not item.java_ok:
+                    lines.append("")
+                    lines.append(
+                        f"Java runtime {item.component!r} is not installed locally."
+                    )
+                    lines.append("Press Enter to download it (needs internet).")
+        else:
+            item = self.selected_remote()
+            if not item:
+                return
+            entry = item.entry
+            lines.append(f"Available: {entry.id}")
+            lines.append(f"Type: {entry.type}")
+            lines.append(f"Released: {entry.release_time[:10]}")
+            if entry.url:
+                lines.append(f"Manifest: {entry.url}")
+            if entry.sha1:
+                lines.append(f"SHA-1: {entry.sha1}")
+            installed = {it.id for it in self.installed}
+            lines.append(f"Installed: {'yes' if entry.id in installed else 'no'}")
+            lines.append("")
+            lines.append("Press Enter to install this version.")
+        self.message("Version details", lines)
 
     # -- settings ------------------------------------------------------
 
@@ -2931,6 +3442,21 @@ class Ui:
             ("Runtime auto-install", "on" if self.opts.auto_runtime else "off"),
         ]
 
+    def _setting_value(self, index: int) -> tuple[str, int]:
+        curses = self.curses
+        g = self.g
+        rows = self.settings_rows()
+        value = rows[index][1]
+        if index in (4, 5, 7):
+            if value == "on":
+                return g["dot"] + " on", self.attr(self.C_OK, curses.A_BOLD)
+            return g["ring"] + " off", self.attr(self.C_MUTED, curses.A_DIM)
+        if index in (2, 3) and value == "auto":
+            return "auto", self.attr(self.C_MUTED, curses.A_DIM)
+        if index in (0, 1):
+            return value, self.attr(self.C_ACCENT, curses.A_BOLD)
+        return value, curses.A_BOLD
+
     def render_settings(self, index: int) -> None:
         curses = self.curses
         self.screen.erase()
@@ -2940,7 +3466,7 @@ class Ui:
                 0,
                 0,
                 f"{APP}: terminal too small (need at least 50x16)",
-                self.attr(3, curses.A_BOLD),
+                self.attr(self.C_ERROR, curses.A_BOLD),
                 cols,
             )
             try:
@@ -2949,68 +3475,169 @@ class Ui:
                 pass
             return
 
-        title = f" {APP} settings "
-        self._add(0, 0, title, curses.A_BOLD | self.attr(1), cols)
-        self._add(
+        g = self.g
+        left = f" {APP}  settings "
+        right = f"s save  {g['mid']}  Esc cancel"
+        if len(right) > cols - len(left) - 4:
+            right = "s save"
+        self._draw_header(left, right)
+        self._segments(
             1,
-            0,
-            f"File: {settings_path()}",
-            self.attr(1, curses.A_DIM),
-            cols,
+            1,
+            [
+                ("File  ", self.attr(self.C_MUTED, curses.A_DIM)),
+                (
+                    str(settings_path()),
+                    self.attr(self.C_MUTED, curses.A_DIM),
+                ),
+            ],
+            cols - 2,
         )
 
         rows = self.settings_rows()
-        label_width = max(22, min(26, cols // 3))
-        top = 2
-        for number, (label, value) in enumerate(rows):
-            attr = (
-                curses.A_REVERSE | curses.A_BOLD if number == index else 0
+        groups = (
+            ("Memory", (0, 1)),
+            ("Window", (2, 3, 4)),
+            ("Installer", (5, 6, 7)),
+        )
+        label_x = 3
+        value_margin = 2
+        y = 2
+        group_gap = height >= 20
+        for group_number, (name, indexes) in enumerate(groups):
+            heading = f" {name.upper()} "
+            rule = g["h"] * max(0, cols - len(heading) - 3)
+            self._segments(
+                y,
+                1,
+                [
+                    (heading, self.attr(self.C_ACCENT, curses.A_BOLD)),
+                    (rule, self.attr(self.C_MUTED, curses.A_DIM)),
+                ],
+                cols - 2,
             )
-            self._fill(top + number, 1, max(10, cols - 2), attr)
-            self._add(top + number, 2, label, attr, label_width)
-            self._add(
-                top + number,
-                2 + label_width,
-                value,
-                attr,
-                max(1, cols - label_width - 3),
-            )
+            y += 1
+            for number in indexes:
+                label = rows[number][0]
+                value, value_attr = self._setting_value(number)
+                value_x = max(
+                    label_x + len(label) + 1, cols - value_margin - len(value)
+                )
+                if number == index:
+                    attr = self.attr(self.C_SELECTED, curses.A_BOLD)
+                    self._fill(y, 1, cols - 2, attr)
+                    self._put(y, 1, g["selected"], attr)
+                    self._put(y, label_x, label, attr, cols - label_x - 2)
+                    self._put(
+                        y,
+                        value_x,
+                        value,
+                        attr,
+                        cols - value_margin - value_x,
+                    )
+                else:
+                    self._put(
+                        y,
+                        label_x,
+                        label,
+                        curses.A_BOLD,
+                        cols - label_x - 2,
+                    )
+                    self._put(
+                        y,
+                        value_x,
+                        value,
+                        value_attr,
+                        cols - value_margin - value_x,
+                    )
+                y += 1
+            if group_gap and group_number < len(groups) - 1:
+                y += 1
 
-        actions_top = top + len(rows) + 1
-        for offset, label in enumerate(("Save and close", "Cancel")):
-            number = len(rows) + offset
-            attr = (
-                curses.A_REVERSE | curses.A_BOLD if number == index else 0
+        if height >= 22:
+            y += 1
+        actions_top = y
+        for offset, (label, color) in enumerate(
+            (
+                ("Save and close", self.C_OK),
+                ("Cancel", self.C_MUTED),
             )
-            self._fill(actions_top + offset, 1, max(10, cols - 2), attr)
-            self._add(actions_top + offset, 2, label, attr, cols - 3)
+        ):
+            number = len(rows) + offset
+            action_y = actions_top + offset
+            if number == index:
+                attr = self.attr(self.C_SELECTED, curses.A_BOLD)
+                self._fill(action_y, 1, cols - 2, attr)
+                self._put(
+                    action_y,
+                    1,
+                    f"{g['selected']} [ {label} ]",
+                    attr,
+                    cols - 3,
+                )
+            else:
+                self._put(
+                    action_y,
+                    label_x,
+                    f"[ {label} ]",
+                    self.attr(color, curses.A_BOLD),
+                    cols - label_x - 2,
+                )
 
         horizon = horizon_versions()
-        info_y = max(actions_top + 2, height - 4)
         if horizon:
             newest = horizon[0]
             state = "prepared" if newest["prepared"] else "not prepared"
-            info = (
-                f"Rust Edition: {len(horizon)} build(s), newest "
+            first = (
+                f"Rust Edition  {len(horizon)} build(s)  {g['mid']}  newest "
                 f"{newest['tag']} ({state})"
             )
         else:
-            info = "Rust Edition: not installed (run horizon-tui to add one)"
-        self._add(info_y, 0, info, self.attr(5, curses.A_DIM), cols)
-        self._add(
-            info_y + 1,
-            0,
-            "Memory: Java only. Window: both editions.",
-            self.attr(5, curses.A_DIM),
-            cols,
-        )
-        hint = "Up/Down  Enter edit/toggle  s save  Esc cancel"
+            first = "Rust Edition  not installed  (run horizon-tui to add one)"
+        info_lines = [
+            first,
+            f"Memory applies to Java  {g['mid']}  window to both editions",
+        ]
+        info_start = (height - 1) - len(info_lines)
+        if info_start > actions_top + 1:
+            for offset, line in enumerate(info_lines):
+                self._put(
+                    info_start + offset,
+                    1,
+                    line,
+                    self.attr(self.C_MUTED, curses.A_DIM),
+                    cols - 2,
+                )
+
         if self.status:
-            self._add(
-                height - 1, 0, self.status, curses.A_BOLD | self.attr(3), cols
+            lowered = self.status.lower()
+            bad = any(
+                word in lowered
+                for word in ("error", "cannot", "failed", "missing", "invalid")
+            )
+            self._segments(
+                height - 1,
+                1,
+                [
+                    (
+                        (g["ring"] if bad else g["dot"]) + " ",
+                        self.attr(
+                            self.C_ERROR if bad else self.C_OK, curses.A_BOLD
+                        ),
+                    ),
+                    (self.status, curses.A_BOLD),
+                ],
+                cols - 2,
             )
         else:
-            self._add(height - 1, 0, hint, curses.A_BOLD | self.attr(5), cols)
+            self._draw_hint(
+                [
+                    (g["up"] + g["down"], "move"),
+                    ("Enter", "edit/toggle"),
+                    ("s", "save"),
+                    ("Esc", "cancel"),
+                ]
+            )
         try:
             self.screen.refresh()
         except curses.error:
@@ -3018,7 +3645,6 @@ class Ui:
 
     def prompt_text(self, label: str, current: str) -> str | None:
         curses = self.curses
-        height, cols = self._size()
         self.screen.timeout(-1)
         text = current
         try:
@@ -3027,22 +3653,17 @@ class Ui:
             except curses.error:
                 pass
             while True:
-                self._fill(height - 1, 0, cols, self.attr(5))
-                self._add(
-                    height - 1,
-                    0,
-                    f"{label}: {text}   Enter=ok  Esc=cancel",
-                    self.attr(1),
-                    cols,
-                )
+                self._input_bar(label, text, "Enter ok  Esc cancel")
                 self.screen.refresh()
                 key = self.screen.getch()
-                if key in (10, 13):
+                if key in (10, 13, curses.KEY_ENTER):
                     return text
                 if key == 27:
                     return None
                 if key in (curses.KEY_BACKSPACE, 127, 8):
                     text = text[:-1]
+                elif key == 21:
+                    text = ""
                 elif 32 <= key < 127:
                     text += chr(key)
         finally:
@@ -3210,7 +3831,7 @@ class Ui:
                 if key in (curses.KEY_END, ord("G")):
                     index = rows + 1
                     continue
-                if key in (10, 13, 32):
+                if key in (10, 13, curses.KEY_ENTER, 32):
                     if index < rows:
                         self.edit_setting(index)
                         continue
@@ -3271,7 +3892,7 @@ class Ui:
         if key in (curses.KEY_END, ord("G")):
             self.move_end(True)
             return
-        if key in (10, 13):
+        if key in (10, 13, curses.KEY_ENTER):
             if self.focus == 0:
                 self.play_selected()
             else:
@@ -3396,6 +4017,14 @@ def run_tui(opts: Options) -> int:
         raise McError("Python curses is not available; use --list/--version instead")
 
     def start(screen):
+        try:
+            screen.keypad(True)
+        except curses.error:
+            pass
+        try:
+            curses.set_escdelay(25)
+        except (AttributeError, curses.error):
+            pass
         ui = Ui(screen, opts)
         return ui.run()
 
