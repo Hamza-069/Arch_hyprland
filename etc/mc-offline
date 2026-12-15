@@ -1,0 +1,3530 @@
+#!/usr/bin/env python3
+"""
+mc-offline - an offline Minecraft launcher with a TUI and version installer.
+
+It uses the standard ~/.minecraft layout, the Mojang JRE runtimes already
+downloaded by Legacy Launcher (or fetched on demand), and an offline account.
+Horizon, the Minecraft Rust Edition client, is detected and can be launched
+from the same TUI.
+
+Launching never contacts the network.  Installing a version, or downloading a
+missing Java runtime, does need a working internet connection.
+
+Examples:
+    mc-offline                          # interactive TUI (Java + Rust Edition)
+    mc-offline --list                   # installed Java and Horizon versions
+    mc-offline --available              # versions available from Mojang
+    mc-offline --install 26.4.1-rc-1    # install a version
+    mc-offline --install-latest         # install newest release
+    mc-offline -v 26.4                  # start a version directly
+    mc-offline -v "Fabric 26.3"         # existing modded installs work too
+    mc-offline --horizon                # start the selected Horizon build
+    mc-offline -v nightly-2026-11-15-280c0ed
+    mc-offline --dry-run -v 26.3        # print the Java command
+    mc-offline --install-runtime -v 1.12.2
+    mc-offline --show-settings          # print the settings file
+
+Settings live in ~/.config/mc-offline/settings.json.  Press c in the TUI to
+edit memory, resolution, fullscreen and installer options.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import queue
+import re
+import shlex
+import shutil
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Iterable, NoReturn
+
+APP = "mc-offline"
+VERSION = "2.1.0"
+USER_AGENT = f"{APP}/{VERSION}"
+
+MANIFEST_URL = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
+JAVA_MANIFEST_URL = (
+    "https://launchermeta.mojang.com/v1/products/java-runtime/"
+    "2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json"
+)
+DEFAULT_LIBRARIES_URL = "https://libraries.minecraft.net/"
+MANIFEST_TTL = 15 * 60  # seconds
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+
+def die(message: str) -> NoReturn:
+    print(f"{APP}: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+class McError(Exception):
+    """An error that should be shown to the user without a traceback."""
+
+
+class DownloadError(McError):
+    pass
+
+
+def human_bytes(value: float) -> str:
+    value = float(value)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if value < 1024 or unit == "GiB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} GiB"
+
+
+def cache_root() -> Path:
+    base = os.environ.get("XDG_CACHE_HOME")
+    return (Path(base) if base else Path.home() / ".cache") / APP
+
+
+def manifest_cache_path() -> Path:
+    return cache_root() / "version_manifest_v2.json"
+
+
+def write_json_atomic(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def config_root() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME")
+    return (Path(base) if base else Path.home() / ".config") / APP
+
+
+def settings_path() -> Path:
+    return config_root() / "settings.json"
+
+
+DEFAULT_SETTINGS = {
+    "memory_min": "512M",
+    "memory_max": "2816M",
+    "width": None,
+    "height": None,
+    "fullscreen": False,
+    "snapshots": False,
+    "jobs": 8,
+    "auto_runtime": True,
+}
+
+
+def load_settings() -> dict:
+    """Read the settings file, ignoring missing keys and bad values."""
+    settings = dict(DEFAULT_SETTINGS)
+    try:
+        raw = json.loads(settings_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return settings
+    if not isinstance(raw, dict):
+        return settings
+
+    for key in ("memory_min", "memory_max"):
+        try:
+            settings[key] = parse_memory(str(raw[key]))
+        except (KeyError, argparse.ArgumentTypeError):
+            pass
+    for key in ("width", "height"):
+        value = raw.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            settings[key] = value
+    for key in ("fullscreen", "snapshots", "auto_runtime"):
+        if isinstance(raw.get(key), bool):
+            settings[key] = raw[key]
+    jobs = raw.get("jobs")
+    if isinstance(jobs, int) and not isinstance(jobs, bool) and 1 <= jobs <= 64:
+        settings["jobs"] = jobs
+    if memory_mib(settings["memory_min"]) > memory_mib(settings["memory_max"]):
+        settings["memory_min"] = DEFAULT_SETTINGS["memory_min"]
+        settings["memory_max"] = DEFAULT_SETTINGS["memory_max"]
+    return settings
+
+
+def save_settings_file(opts: "Options") -> None:
+    write_json_atomic(
+        settings_path(),
+        {
+            "memory_min": opts.memory_min,
+            "memory_max": opts.memory_max,
+            "width": opts.width,
+            "height": opts.height,
+            "fullscreen": opts.fullscreen,
+            "snapshots": opts.snapshots,
+            "jobs": opts.jobs,
+            "auto_runtime": opts.auto_runtime,
+        },
+    )
+
+
+def sha1_bytes(data: bytes) -> str:
+    return hashlib.sha1(data).hexdigest()
+
+
+def sha1_file(path: Path) -> str:
+    digest = hashlib.sha1()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def safe_relpath(name: str) -> Path | None:
+    """Return a relative path that cannot escape its destination directory."""
+    name = name.replace("\\", "/").lstrip("/")
+    path = Path(name)
+    if not name or any(part in ("", ".", "..") for part in path.parts):
+        return None
+    return path
+
+
+def http_get(url: str, timeout: float = 60.0, retries: int = 3) -> bytes:
+    last_error: Exception | None = None
+    for attempt in range(retries):
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return response.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code in (400, 401, 403, 404):
+                raise DownloadError(f"HTTP {exc.code} for {url}") from exc
+            last_error = exc
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+            last_error = exc
+        if attempt + 1 < retries:
+            time.sleep(0.8 * (attempt + 1))
+    raise DownloadError(f"cannot download {url}: {last_error}")
+
+
+def fetch_json(url: str, timeout: float = 60.0, retries: int = 3):
+    raw = http_get(url, timeout=timeout, retries=retries)
+    try:
+        return json.loads(raw)
+    except ValueError as exc:
+        raise DownloadError(f"invalid JSON from {url}: {exc}") from exc
+
+
+# ---------------------------------------------------------------------------
+# Mojang rule evaluation
+# ---------------------------------------------------------------------------
+
+OS_NAME = {"linux": "linux", "darwin": "osx", "win32": "windows"}.get(
+    sys.platform, sys.platform
+)
+ARCH = platform.machine().lower()
+
+
+def _os_rule_matches(rule: dict) -> bool:
+    name = rule.get("name")
+    if name and name != OS_NAME:
+        return False
+
+    arch = rule.get("arch")
+    if arch:
+        aliases = {
+            "x86_64": {"x86_64", "amd64"},
+            "x86": {"x86", "i386", "i486", "i586", "i686"},
+            "arm64": {"aarch64", "arm64"},
+            "arm32": {"arm", "arm32", "armv7l"},
+        }
+        if ARCH not in aliases.get(arch, {arch}):
+            return False
+
+    version = rule.get("version")
+    if version:
+        try:
+            if not re.fullmatch(version, platform.release()):
+                return False
+        except re.error:
+            return False
+    return True
+
+
+def rules_allow(rules: list | None, features: dict | None = None) -> bool:
+    """Evaluate a Mojang library/argument rule list for this machine."""
+    if not rules:
+        return True
+
+    allowed = False
+    for rule in rules:
+        if rule.get("os") and not _os_rule_matches(rule["os"]):
+            continue
+
+        wanted = rule.get("features")
+        if wanted:
+            if not features or not all(features.get(k) == v for k, v in wanted.items()):
+                continue
+
+        action = rule.get("action", "allow")
+        if action == "allow":
+            allowed = True
+        elif action == "disallow":
+            return False
+    return allowed
+
+
+def flatten(value) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        out: list[str] = []
+        for item in value:
+            out.extend(flatten(item))
+        return out
+    return []
+
+
+def collect_args(entries: list | None, features: dict) -> list[str]:
+    out: list[str] = []
+    for entry in entries or []:
+        if isinstance(entry, str):
+            out.append(entry)
+            continue
+        if not isinstance(entry, dict):
+            continue
+        if not rules_allow(entry.get("rules"), features):
+            continue
+        out.extend(flatten(entry.get("value")))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Account / properties / paths
+# ---------------------------------------------------------------------------
+
+
+def read_properties(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith("!"):
+            continue
+        key, sep, value = line.partition("=")
+        if sep:
+            values[key.strip()] = value.strip().replace("\\:", ":")
+    return values
+
+
+def offline_uuid(name: str) -> str:
+    """UUID used by Legacy Launcher / vanilla for a plain offline account."""
+    digest = bytearray(hashlib.md5(f"OfflinePlayer:{name}".encode("utf-8")).digest())
+    digest[6] = (digest[6] & 0x0F) | 0x30
+    digest[8] = (digest[8] & 0x3F) | 0x80
+    return str(uuid.UUID(bytes=bytes(digest)))
+
+
+def maven_path(
+    mc_dir: Path, group: str, name: str, version: str, classifier: str | None = None
+) -> Path:
+    filename = f"{name}-{version}"
+    if classifier:
+        filename += f"-{classifier}"
+    filename += ".jar"
+    return mc_dir / "libraries" / Path(*group.split(".")) / name / version / filename
+
+
+def maven_relative(group: str, name: str, version: str, classifier: str | None = None) -> str:
+    filename = f"{name}-{version}"
+    if classifier:
+        filename += f"-{classifier}"
+    filename += ".jar"
+    return "/".join(group.split(".") + [name, version, filename])
+
+
+def library_path(mc_dir: Path, library: dict) -> Path:
+    """Resolve a library the way this launcher wants to use it.
+
+    Legacy Launcher swaps Mojang's authlib for Ely.by's authlib and replaces
+    Mojang's blocklist library ("patchy") with an empty jar.  Reuse those
+    replacements when present, so existing installs behave exactly as before.
+    """
+    parts = library["name"].split(":")
+    if len(parts) < 3:
+        raise McError(f"bad library name: {library['name']!r}")
+    group, name, version = parts[:3]
+    classifier = parts[3] if len(parts) > 3 else None
+
+    if group == "com.mojang" and name == "authlib" and not classifier:
+        for ely_version in (f"{version}-ely.2", f"{version}-ely.1"):
+            candidate = maven_path(mc_dir, "by.ely", "authlib", ely_version)
+            if candidate.is_file():
+                return candidate
+
+    if group == "com.mojang" and name == "patchy" and not classifier:
+        candidate = maven_path(mc_dir, "ru.tln4", "empty", "0.1")
+        if candidate.is_file():
+            return candidate
+
+    artifact = (library.get("downloads") or {}).get("artifact") or {}
+    if artifact.get("path"):
+        return mc_dir / "libraries" / artifact["path"]
+
+    return maven_path(mc_dir, group, name, version, classifier)
+
+
+def classifier_path(mc_dir: Path, library: dict, classifier: str) -> Path | None:
+    downloads = (library.get("downloads") or {}).get("classifiers") or {}
+    artifact = downloads.get(classifier)
+    if artifact and artifact.get("path"):
+        return mc_dir / "libraries" / artifact["path"]
+    return None
+
+
+def library_download(
+    mc_dir: Path, library: dict, classifier: str | None = None
+) -> tuple[Path, str, str | None, int | None] | None:
+    """Return (path, url, sha1, size) for an installable library jar."""
+    parts = library["name"].split(":")
+    if len(parts) < 3:
+        return None
+    group, name, version = parts[:3]
+    if classifier is None and len(parts) > 3:
+        classifier = parts[3]
+
+    downloads = library.get("downloads") or {}
+    if classifier:
+        artifact = (downloads.get("classifiers") or {}).get(classifier)
+    else:
+        artifact = downloads.get("artifact")
+
+    if artifact:
+        path = artifact.get("path")
+        url = artifact.get("url")
+        if path and url:
+            return (
+                mc_dir / "libraries" / path,
+                url,
+                artifact.get("sha1"),
+                artifact.get("size"),
+            )
+
+    # Old/modded metadata sometimes only has a Maven repository URL.
+    if classifier and not artifact:
+        return None
+    if classifier is None and "downloads" in library and not artifact:
+        # A natives-only library has classifiers but no base artifact.
+        return None
+
+    base = library.get("url")
+    if not base:
+        group_host = group.split(".")[0]
+        if group_host in ("org", "com", "net", "io", "at", "ca", "ru"):
+            base = DEFAULT_LIBRARIES_URL
+        else:
+            base = DEFAULT_LIBRARIES_URL
+    base = base.rstrip("/") + "/"
+    rel = maven_relative(group, name, version, classifier)
+    return (
+        maven_path(mc_dir, group, name, version, classifier),
+        base + rel,
+        None,
+        None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Version metadata
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class VersionEntry:
+    id: str
+    type: str
+    url: str
+    release_time: str
+    sha1: str | None = None
+
+    @classmethod
+    def from_json(cls, data: dict) -> "VersionEntry":
+        return cls(
+            id=str(data["id"]),
+            type=str(data.get("type", "release")),
+            url=str(data["url"]),
+            release_time=str(data.get("releaseTime") or data.get("time") or ""),
+            sha1=data.get("sha1"),
+        )
+
+
+def load_manifest(
+    force: bool = False, reporter: "Reporter | None" = None
+) -> dict:
+    """Load the Mojang version list, using a cached copy when possible."""
+    reporter = reporter or NullReporter()
+    path = manifest_cache_path()
+    cached: dict | None = None
+    if path.is_file():
+        try:
+            cached = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cached = None
+
+    if cached is not None and not force:
+        try:
+            age = time.time() - path.stat().st_mtime
+        except OSError:
+            age = MANIFEST_TTL + 1
+        if age < MANIFEST_TTL:
+            return cached
+
+    try:
+        data = fetch_json(MANIFEST_URL)
+    except Exception as exc:
+        if cached is not None:
+            reporter.log(f"Could not update version list ({exc}); using cached list.")
+            return cached
+        raise McError(
+            "cannot download the Minecraft version list; "
+            "check the internet connection or use an installed version"
+        ) from exc
+
+    if not isinstance(data, dict) or not isinstance(data.get("versions"), list):
+        if cached is not None:
+            return cached
+        raise McError("Mojang returned an unexpected version list")
+
+    try:
+        write_json_atomic(path, data)
+    except OSError:
+        pass
+    return data
+
+
+def read_manifest_cache() -> dict | None:
+    path = manifest_cache_path()
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def manifest_entries(manifest: dict) -> list[VersionEntry]:
+    entries: list[VersionEntry] = []
+    for raw in manifest.get("versions", []):
+        try:
+            entries.append(VersionEntry.from_json(raw))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return entries
+
+
+def find_entry(manifest: dict, version_id: str) -> VersionEntry:
+    for entry in manifest_entries(manifest):
+        if entry.id == version_id:
+            return entry
+    raise McError(f"version {version_id!r} was not found in the Mojang version list")
+
+
+def latest_entry(manifest: dict, snapshots: bool = False) -> VersionEntry:
+    latest = manifest.get("latest") or {}
+    version_id = latest.get("snapshot" if snapshots else "release")
+    if not version_id:
+        raise McError("the Mojang version list does not contain a latest version")
+    return find_entry(manifest, str(version_id))
+
+
+def merge_versions(parent: dict, child: dict) -> dict:
+    """Merge an inheritsFrom child on top of its parent."""
+    merged = dict(parent)
+    for key, value in child.items():
+        if key in ("libraries", "arguments", "inheritsFrom"):
+            continue
+        merged[key] = value
+
+    merged["id"] = child.get("id", parent.get("id"))
+
+    libraries: list[dict] = []
+    seen: set[str] = set()
+    for library in list(child.get("libraries") or []) + list(parent.get("libraries") or []):
+        name = library.get("name", "")
+        parts = name.split(":")
+        key = ":".join(parts[:2] + ([parts[3]] if len(parts) > 3 else []))
+        if key in seen:
+            continue
+        seen.add(key)
+        libraries.append(library)
+    merged["libraries"] = libraries
+
+    if "arguments" in child or "arguments" in parent:
+        child_args = child.get("arguments") or {}
+        parent_args = parent.get("arguments") or {}
+        merged["arguments"] = {
+            "jvm": list(parent_args.get("jvm") or []) + list(child_args.get("jvm") or []),
+            "game": list(parent_args.get("game") or []) + list(child_args.get("game") or []),
+        }
+    return merged
+
+
+def load_version(
+    mc_dir: Path, version_id: str, _seen: set[str] | None = None
+) -> tuple[dict, list[str]]:
+    """Read a version JSON and resolve inheritsFrom.  Returns (data, chain)."""
+    seen = set(_seen or ())
+    if version_id in seen:
+        raise McError(f"circular inheritsFrom chain at {version_id!r}")
+    seen.add(version_id)
+
+    path = mc_dir / "versions" / version_id / f"{version_id}.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise McError(f"cannot read version {version_id!r}: {exc}") from exc
+    except ValueError as exc:
+        raise McError(f"invalid version JSON {path}: {exc}") from exc
+
+    parent_id = data.get("inheritsFrom")
+    if not parent_id:
+        return data, [version_id]
+
+    parent, chain = load_version(mc_dir, str(parent_id), seen)
+    return merge_versions(parent, data), [version_id] + chain
+
+
+def version_jar(mc_dir: Path, version_id: str, version: dict, chain: list[str]) -> Path:
+    versions = mc_dir / "versions"
+    own = versions / version_id / f"{version_id}.jar"
+    if own.is_file():
+        return own
+    jar_id = version.get("jar")
+    if jar_id:
+        candidate = versions / str(jar_id) / f"{jar_id}.jar"
+        if candidate.is_file():
+            return candidate
+    if len(chain) > 1:
+        parent_id = chain[1]
+        candidate = versions / parent_id / f"{parent_id}.jar"
+        if candidate.is_file():
+            return candidate
+    return own
+
+
+def version_complete(mc_dir: Path, version_id: str) -> bool:
+    version_dir = mc_dir / "versions" / version_id
+    if (version_dir / ".installing").exists():
+        return False
+    if not (version_dir / f"{version_id}.json").is_file():
+        return False
+    try:
+        version, chain = load_version(mc_dir, version_id)
+    except McError:
+        return False
+    return version_jar(mc_dir, version_id, version, chain).is_file()
+
+
+def installed_versions(mc_dir: Path) -> list[dict]:
+    versions_dir = mc_dir / "versions"
+    if not versions_dir.is_dir():
+        return []
+    result: list[dict] = []
+    for path in versions_dir.iterdir():
+        if not path.is_dir():
+            continue
+        version_id = path.name
+        if not version_complete(mc_dir, version_id):
+            continue
+        try:
+            version, chain = load_version(mc_dir, version_id)
+        except McError:
+            continue
+        result.append(
+            {
+                "id": version_id,
+                "version": version,
+                "chain": chain,
+                "path": path,
+                "release_time": str(version.get("releaseTime") or ""),
+                "type": str(version.get("type") or "release"),
+            }
+        )
+    result.sort(
+        key=lambda item: (item["release_time"], item["id"].lower()), reverse=True
+    )
+    return result
+
+
+def find_version(
+    mc_dir: Path, version: str | None, default_version: str
+) -> str:
+    installed = [item["id"] for item in installed_versions(mc_dir)]
+    if not installed:
+        raise McError(f"no installed versions in {mc_dir / 'versions'}")
+
+    wanted = version or default_version
+    if wanted and wanted in installed:
+        return wanted
+    for candidate in installed:
+        if candidate.lower() == (wanted or "").lower():
+            return candidate
+    if version:
+        raise McError(
+            f"version {version!r} is not installed; installed: {', '.join(installed)}"
+        )
+    return installed[0]
+
+
+def required_component(version: dict) -> str | None:
+    component = (version.get("javaVersion") or {}).get("component")
+    if component:
+        return str(component)
+    release = str(version.get("releaseTime") or "")
+    if release and release[:4] <= "2016":
+        return "jre-legacy"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Java runtimes
+# ---------------------------------------------------------------------------
+
+
+def runtime_platform() -> str:
+    if OS_NAME == "windows":
+        if ARCH in ("aarch64", "arm64"):
+            return "windows-arm64"
+        if ARCH in ("x86", "i386", "i486", "i586", "i686"):
+            return "windows-x86"
+        return "windows-x64"
+    if OS_NAME == "osx":
+        return "mac-os-arm64" if ARCH in ("aarch64", "arm64") else "mac-os"
+    return "linux"
+
+
+def runtime_root(mc_dir: Path, component: str) -> Path:
+    platform_name = runtime_platform()
+    return mc_dir / "runtime" / component / platform_name / component
+
+
+def local_java(
+    mc_dir: Path, tlauncher_dir: Path, component: str | None
+) -> Path | None:
+    if not component:
+        return None
+    tlauncher = (
+        tlauncher_dir
+        / "mojang_jre"
+        / component
+        / runtime_platform()
+        / component
+        / "bin"
+        / "java"
+    )
+    if tlauncher.is_file():
+        return tlauncher
+    ours = runtime_root(mc_dir, component) / "bin" / "java"
+    if ours.is_file():
+        return ours
+    return None
+
+
+def system_java() -> Path | None:
+    found = shutil.which("java")
+    return Path(found) if found else None
+
+
+def choose_java(
+    mc_dir: Path,
+    tlauncher_dir: Path,
+    version: dict,
+    override: str | None,
+) -> tuple[Path | None, str | None]:
+    """Return (java path, warning)."""
+    if override:
+        path = Path(override).expanduser()
+        if not path.is_file():
+            raise McError(f"java executable not found: {path}")
+        return path, None
+
+    component = required_component(version)
+    if component:
+        path = local_java(mc_dir, tlauncher_dir, component)
+        if path:
+            return path, None
+        fallback = system_java()
+        if fallback:
+            return fallback, (
+                f"Java runtime {component!r} is not installed; using system Java. "
+                f"Run: {APP} --install-runtime"
+            )
+        raise McError(
+            f"Java runtime {component!r} is not installed; run: "
+            f"{APP} --install-runtime"
+        )
+
+    path = system_java()
+    if path:
+        return path, None
+    raise McError("no Java runtime found (looked in ~/.tlauncher, ~/.minecraft/runtime, PATH)")
+
+
+def install_runtime(
+    mc_dir: Path,
+    component: str,
+    reporter: "Reporter | None" = None,
+    jobs: int = 8,
+) -> Path:
+    rep = reporter or NullReporter()
+    existing = runtime_root(mc_dir, component) / "bin" / "java"
+    if existing.is_file():
+        rep.log(f"Java runtime {component} is already installed.")
+        return existing
+
+    rep.log(f"Preparing Java runtime {component}...")
+    all_data = fetch_json(JAVA_MANIFEST_URL)
+    platform_name = runtime_platform()
+    entries = (all_data.get(platform_name) or {}).get(component)
+    if not entries:
+        raise McError(
+            f"Mojang does not provide Java runtime {component!r} for {platform_name}"
+        )
+    manifest_url = (entries[0].get("manifest") or {}).get("url")
+    if not manifest_url:
+        raise McError(f"no manifest for Java runtime {component!r}")
+    jre_manifest = fetch_json(str(manifest_url))
+
+    root = runtime_root(mc_dir, component)
+    root.mkdir(parents=True, exist_ok=True)
+    tasks: list[DownloadTask] = []
+    links: list[tuple[Path, str]] = []
+
+    for relative, info in (jre_manifest.get("files") or {}).items():
+        rel = safe_relpath(relative)
+        if rel is None:
+            continue
+        target = root / rel
+        kind = info.get("type")
+        if kind == "directory":
+            target.mkdir(parents=True, exist_ok=True)
+        elif kind == "file":
+            downloads = info.get("downloads") or {}
+            raw = downloads.get("raw") or downloads.get("lzma")
+            if not raw or not raw.get("url"):
+                continue
+            tasks.append(
+                DownloadTask(
+                    url=str(raw["url"]),
+                    dest=target,
+                    sha1=raw.get("sha1"),
+                    size=raw.get("size"),
+                    executable=bool(info.get("executable")),
+                    label=relative,
+                )
+            )
+        elif kind == "link":
+            link_target = info.get("target")
+            if link_target:
+                links.append((target, str(link_target)))
+
+    run_downloads(tasks, rep, jobs=jobs, label=f"Downloading Java runtime {component}")
+
+    for target, link_target in links:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_symlink() or target.exists():
+            try:
+                target.unlink()
+            except OSError:
+                continue
+        try:
+            os.symlink(link_target, target)
+        except OSError:
+            source = (target.parent / link_target).resolve()
+            try:
+                if source.is_file():
+                    shutil.copy2(source, target)
+            except OSError:
+                pass
+
+    java = root / "bin" / "java"
+    if not java.is_file():
+        raise McError(f"Java runtime {component!r} did not contain bin/java")
+    (root / ".mc-offline-installed").write_text(
+        json.dumps({"component": component, "source": manifest_url}) + "\n",
+        encoding="utf-8",
+    )
+    rep.log(f"Java runtime {component} installed in {root}")
+    return java
+
+
+# ---------------------------------------------------------------------------
+# Download machinery
+# ---------------------------------------------------------------------------
+
+
+class Reporter:
+    def start(self, label: str, total: int, total_bytes: int) -> None:
+        pass
+
+    def update(
+        self,
+        label: str,
+        done: int,
+        total: int,
+        bytes_done: int,
+        total_bytes: int,
+        current: str,
+    ) -> None:
+        pass
+
+    def log(self, message: str) -> None:
+        pass
+
+
+class NullReporter(Reporter):
+    pass
+
+
+class CliReporter(Reporter):
+    def __init__(self, stream=None) -> None:
+        self.stream = stream or sys.stderr
+        self._last = 0.0
+        self._line = ""
+
+    def _write(self, text: str) -> None:
+        self.stream.write(text)
+        self.stream.flush()
+
+    def _clear(self) -> None:
+        if self._line:
+            self._write("\r" + " " * len(self._line) + "\r")
+            self._line = ""
+
+    def start(self, label: str, total: int, total_bytes: int) -> None:
+        self._clear()
+        self._write(f"{label}: {total} file(s), {human_bytes(total_bytes)}\n")
+
+    def update(
+        self,
+        label: str,
+        done: int,
+        total: int,
+        bytes_done: int,
+        total_bytes: int,
+        current: str,
+    ) -> None:
+        now = time.monotonic()
+        if now - self._last < 0.12 and done < total:
+            return
+        self._last = now
+        if total_bytes and bytes_done:
+            fraction = min(1.0, bytes_done / total_bytes)
+        else:
+            fraction = done / total if total else 1.0
+        width = 22
+        filled = int(fraction * width)
+        bar = "#" * filled + "-" * (width - filled)
+        text = (
+            f"\r[{bar}] {fraction * 100:3.0f}%  {done}/{total} files  "
+            f"{human_bytes(bytes_done)}"
+        )
+        if len(text) > 100:
+            text = text[:100]
+        self._clear()
+        self._line = text
+        self._write(text)
+
+    def log(self, message: str) -> None:
+        self._clear()
+        self._write(message + "\n")
+
+
+class QueueReporter(Reporter):
+    def __init__(self, events: "queue.Queue") -> None:
+        self.events = events
+
+    def start(self, label: str, total: int, total_bytes: int) -> None:
+        self.events.put(
+            (
+                "progress",
+                {
+                    "label": label,
+                    "done": 0,
+                    "total": total,
+                    "bytes": 0,
+                    "total_bytes": total_bytes,
+                    "current": "",
+                    "phase_start": True,
+                },
+            )
+        )
+
+    def update(
+        self,
+        label: str,
+        done: int,
+        total: int,
+        bytes_done: int,
+        total_bytes: int,
+        current: str,
+    ) -> None:
+        self.events.put(
+            (
+                "progress",
+                {
+                    "label": label,
+                    "done": done,
+                    "total": total,
+                    "bytes": bytes_done,
+                    "total_bytes": total_bytes,
+                    "current": current,
+                },
+            )
+        )
+
+    def log(self, message: str) -> None:
+        self.events.put(("log", message))
+
+
+@dataclass(frozen=True)
+class DownloadTask:
+    url: str
+    dest: Path
+    sha1: str | None = None
+    size: int | None = None
+    executable: bool = False
+    label: str = ""
+
+    def exists(self) -> bool:
+        try:
+            if not self.dest.is_file():
+                return False
+            if self.size is not None and self.dest.stat().st_size != int(self.size):
+                return False
+            return True
+        except OSError:
+            return False
+
+
+def _download_one(
+    task: DownloadTask,
+    state: dict,
+    lock: threading.Lock,
+    reporter: Reporter,
+    label: str,
+) -> None:
+    if task.exists():
+        with lock:
+            state["done"] += 1
+            state["skipped"] += 1
+            reporter.update(
+                label,
+                state["done"],
+                state["total"],
+                state["bytes"],
+                state["total_bytes"],
+                task.label or task.dest.name,
+            )
+        return
+
+    task.dest.parent.mkdir(parents=True, exist_ok=True)
+    part = task.dest.with_name(task.dest.name + f".part-{os.getpid()}-{threading.get_ident()}")
+    digest = hashlib.sha1()
+    received = 0
+    last_emit = 0.0
+
+    try:
+        for attempt in range(3):
+            digest = hashlib.sha1()
+            received = 0
+            try:
+                request = urllib.request.Request(
+                    task.url, headers={"User-Agent": USER_AGENT}
+                )
+                with urllib.request.urlopen(request, timeout=90) as response, part.open(
+                    "wb"
+                ) as handle:
+                    while True:
+                        chunk = response.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        handle.write(chunk)
+                        digest.update(chunk)
+                        received += len(chunk)
+                        now = time.monotonic()
+                        if now - last_emit > 0.12:
+                            last_emit = now
+                            with lock:
+                                state["bytes"] += len(chunk)
+                                reporter.update(
+                                    label,
+                                    state["done"],
+                                    state["total"],
+                                    state["bytes"],
+                                    state["total_bytes"],
+                                    task.label or task.dest.name,
+                                )
+                        else:
+                            with lock:
+                                state["bytes"] += len(chunk)
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code in (400, 401, 403, 404):
+                    raise DownloadError(
+                        f"HTTP {exc.code} for {task.url}"
+                    ) from exc
+                if attempt == 2:
+                    raise
+                with lock:
+                    state["bytes"] -= received
+                time.sleep(0.8 * (attempt + 1))
+            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+                if attempt == 2:
+                    raise DownloadError(f"{task.url}: {exc}") from exc
+                with lock:
+                    state["bytes"] -= received
+                time.sleep(0.8 * (attempt + 1))
+
+        actual = digest.hexdigest()
+        if task.sha1 and actual.lower() != task.sha1.lower():
+            raise DownloadError(
+                f"checksum mismatch for {task.dest.name}: "
+                f"expected {task.sha1}, got {actual}"
+            )
+
+        os.replace(part, task.dest)
+        if task.executable:
+            try:
+                task.dest.chmod(task.dest.stat().st_mode | 0o111)
+            except OSError:
+                pass
+
+        with lock:
+            state["done"] += 1
+            reporter.update(
+                label,
+                state["done"],
+                state["total"],
+                state["bytes"],
+                state["total_bytes"],
+                task.label or task.dest.name,
+            )
+    finally:
+        try:
+            if part.exists():
+                part.unlink()
+        except OSError:
+            pass
+
+
+def run_downloads(
+    tasks: Iterable[DownloadTask],
+    reporter: Reporter | None = None,
+    jobs: int = 8,
+    label: str = "Downloading files",
+) -> None:
+    rep = reporter or NullReporter()
+
+    # De-duplicate by destination, preferring the first task.
+    unique: dict[str, DownloadTask] = {}
+    for task in tasks:
+        unique.setdefault(str(task.dest), task)
+
+    pending = [task for task in unique.values() if not task.exists()]
+    skipped = len(unique) - len(pending)
+    if not pending:
+        if unique:
+            rep.log(f"{label}: everything is already present.")
+        return
+
+    total = len(pending)
+    total_bytes = sum(int(task.size or 0) for task in pending)
+    state = {
+        "done": 0,
+        "total": total,
+        "bytes": 0,
+        "total_bytes": total_bytes,
+        "skipped": skipped,
+    }
+    lock = threading.Lock()
+    rep.start(label, total, total_bytes)
+
+    errors: list[str] = []
+    with ThreadPoolExecutor(max_workers=max(1, min(jobs, total))) as pool:
+        futures = {
+            pool.submit(_download_one, task, state, lock, rep, label): task
+            for task in pending
+        }
+        for future, task in futures.items():
+            try:
+                future.result()
+            except Exception as exc:
+                errors.append(f"{task.label or task.dest.name}: {exc}")
+
+    if errors:
+        detail = "\n  ".join(errors[:8])
+        if len(errors) > 8:
+            detail += f"\n  ... and {len(errors) - 8} more"
+        raise DownloadError(f"{label} failed:\n  {detail}")
+
+    rep.log(f"{label}: {total} file(s), {human_bytes(state['bytes'])}.")
+
+
+# ---------------------------------------------------------------------------
+# Installing game versions
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class InstallResult:
+    id: str
+    runtime_warning: str | None = None
+
+
+def _install_features() -> dict:
+    return {
+        "is_demo_user": False,
+        "has_custom_resolution": False,
+        "has_quick_plays_support": False,
+        "is_quick_play_singleplayer": False,
+        "is_quick_play_multiplayer": False,
+        "is_quick_play_realms": False,
+    }
+
+
+def _fetch_asset_index(
+    mc_dir: Path, version: dict, reporter: Reporter
+) -> dict:
+    asset_index = version.get("assetIndex") or {}
+    index_id = asset_index.get("id") or version.get("assets")
+    if not index_id:
+        return {}
+    path = mc_dir / "assets" / "indexes" / f"{index_id}.json"
+    expected = asset_index.get("sha1")
+    if path.is_file():
+        if not expected or sha1_file(path).lower() == str(expected).lower():
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
+
+    reporter.log(f"Fetching asset index {index_id}...")
+    url = asset_index.get("url")
+    if not url:
+        raise McError(f"asset index {index_id!r} has no download URL")
+    raw = http_get(str(url))
+    if expected and sha1_bytes(raw).lower() != str(expected).lower():
+        raise DownloadError(f"checksum mismatch for asset index {index_id}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(raw)
+    try:
+        return json.loads(raw)
+    except ValueError as exc:
+        raise DownloadError(f"invalid asset index {index_id}: {exc}") from exc
+
+
+def _asset_object_path(mc_dir: Path, object_hash: str) -> Path:
+    return mc_dir / "assets" / "objects" / object_hash[:2] / object_hash
+
+
+def _extract_jar(jar: Path, destination: Path) -> None:
+    destination.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(jar) as archive:
+        for info in archive.infolist():
+            if info.is_dir():
+                continue
+            name = info.filename
+            if name.startswith("META-INF/") or name.endswith("/"):
+                continue
+            rel = safe_relpath(name)
+            if rel is None:
+                continue
+            target = destination / rel
+            try:
+                resolved = target.resolve()
+                if destination.resolve() not in resolved.parents:
+                    continue
+            except OSError:
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(info) as source, target.open("wb") as output:
+                shutil.copyfileobj(source, output)
+
+
+def _extract_natives(
+    mc_dir: Path,
+    version_dir: Path,
+    version: dict,
+    force: bool = False,
+) -> int:
+    natives_dir = version_dir / "natives"
+    marker = natives_dir / ".mc-offline-natives"
+    if marker.is_file() and not force:
+        return 0
+
+    extracted = 0
+    for library in version.get("libraries") or []:
+        natives = library.get("natives") or {}
+        classifier = natives.get(OS_NAME)
+        if not classifier:
+            continue
+        path = classifier_path(mc_dir, library, str(classifier))
+        if not path or not path.is_file():
+            continue
+        try:
+            _extract_jar(path, natives_dir)
+            extracted += 1
+        except (OSError, zipfile.BadZipFile):
+            continue
+
+    if extracted:
+        natives_dir.mkdir(parents=True, exist_ok=True)
+        marker.write_text(
+            json.dumps({"extracted": extracted, "time": int(time.time())}) + "\n",
+            encoding="utf-8",
+        )
+    return extracted
+
+
+def _make_virtual_assets(
+    mc_dir: Path, index_id: str, objects: dict, reporter: Reporter
+) -> Path:
+    destination = mc_dir / "assets" / "virtual" / index_id
+    created = 0
+    missing = 0
+    for name, info in objects.items():
+        rel = safe_relpath(str(name))
+        if rel is None:
+            continue
+        target = destination / rel
+        if target.exists():
+            continue
+        object_hash = str(info.get("hash") or "")
+        if not object_hash:
+            continue
+        source = _asset_object_path(mc_dir, object_hash)
+        if not source.is_file():
+            missing += 1
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(source, target)
+        except OSError:
+            try:
+                shutil.copy2(source, target)
+            except OSError:
+                missing += 1
+                continue
+        created += 1
+    if created:
+        reporter.log(f"Prepared {created} legacy asset file(s) in {destination}")
+    if missing:
+        reporter.log(f"Warning: {missing} legacy asset file(s) are missing.")
+    return destination
+
+
+def _version_data_from_entry(entry: VersionEntry) -> dict:
+    raw = http_get(entry.url)
+    if entry.sha1 and sha1_bytes(raw).lower() != entry.sha1.lower():
+        raise DownloadError(f"checksum mismatch for version JSON {entry.id}")
+    try:
+        return json.loads(raw)
+    except ValueError as exc:
+        raise DownloadError(f"invalid version JSON for {entry.id}: {exc}") from exc
+
+
+def install_version(
+    mc_dir: Path,
+    tlauncher_dir: Path,
+    version_id: str,
+    reporter: Reporter | None = None,
+    jobs: int = 8,
+    fetch_runtime: bool = True,
+) -> InstallResult:
+    rep = reporter or NullReporter()
+    manifest = load_manifest(reporter=rep)
+    entry = find_entry(manifest, version_id)
+    rep.log(
+        f"Installing {entry.id} ({entry.type}, {entry.release_time[:10]})..."
+    )
+
+    raw_version = _version_data_from_entry(entry)
+    parent_id = raw_version.get("inheritsFrom")
+    if parent_id:
+        parent_id = str(parent_id)
+        if not version_complete(mc_dir, parent_id):
+            rep.log(f"Installing parent version {parent_id} first...")
+            install_version(
+                mc_dir,
+                tlauncher_dir,
+                parent_id,
+                reporter=rep,
+                jobs=jobs,
+                fetch_runtime=False,
+            )
+        parent, chain = load_version(mc_dir, parent_id)
+        version = merge_versions(parent, raw_version)
+        chain = [version_id] + chain
+    else:
+        version = raw_version
+        chain = [version_id]
+
+    version_dir = mc_dir / "versions" / version_id
+    version_dir.mkdir(parents=True, exist_ok=True)
+    installing_marker = version_dir / ".installing"
+    installing_marker.write_text(
+        json.dumps({"started": int(time.time()), "version": version_id}) + "\n",
+        encoding="utf-8",
+    )
+
+    features = _install_features()
+    tasks: list[DownloadTask] = []
+
+    client = (version.get("downloads") or {}).get("client")
+    if client and client.get("url"):
+        tasks.append(
+            DownloadTask(
+                url=str(client["url"]),
+                dest=version_dir / f"{version_id}.jar",
+                sha1=client.get("sha1"),
+                size=client.get("size"),
+                label=f"{version_id}.jar",
+            )
+        )
+
+    for library in version.get("libraries") or []:
+        if not rules_allow(library.get("rules"), features):
+            continue
+        download = library_download(mc_dir, library)
+        if download:
+            path, url, sha1, size = download
+            tasks.append(
+                DownloadTask(
+                    url=url,
+                    dest=path,
+                    sha1=sha1,
+                    size=size,
+                    label=path.name,
+                )
+            )
+
+        natives = library.get("natives") or {}
+        classifier = natives.get(OS_NAME)
+        if classifier:
+            download = library_download(mc_dir, library, str(classifier))
+            if download:
+                path, url, sha1, size = download
+                tasks.append(
+                    DownloadTask(
+                        url=url,
+                        dest=path,
+                        sha1=sha1,
+                        size=size,
+                        label=path.name,
+                    )
+                )
+
+    objects = _fetch_asset_index(mc_dir, version, rep)
+    asset_index_id = (
+        (version.get("assetIndex") or {}).get("id") or version.get("assets") or ""
+    )
+    for object_hash, info in (objects.get("objects") or {}).items():
+        object_hash = str((info or {}).get("hash") or object_hash)
+        if not object_hash or not re.fullmatch(r"[0-9a-fA-F]{40}", object_hash):
+            continue
+        path = _asset_object_path(mc_dir, object_hash)
+        if path.is_file():
+            continue
+        tasks.append(
+            DownloadTask(
+                url=f"https://resources.download.minecraft.net/{object_hash[:2]}/{object_hash}",
+                dest=path,
+                sha1=object_hash,
+                size=(info or {}).get("size"),
+                label=object_hash[:12],
+            )
+        )
+
+    run_downloads(tasks, rep, jobs=jobs, label=f"Downloading {version_id}")
+
+    natives = _extract_natives(mc_dir, version_dir, version, force=True)
+    if natives:
+        rep.log(f"Extracted {natives} native library archive(s).")
+
+    if asset_index_id in ("legacy", "pre-1.6"):
+        _make_virtual_assets(mc_dir, str(asset_index_id), objects.get("objects") or {}, rep)
+
+    write_json_atomic(version_dir / f"{version_id}.json", raw_version)
+    installing_marker.unlink(missing_ok=True)
+
+    runtime_warning: str | None = None
+    component = required_component(version)
+    if fetch_runtime and component and not local_java(mc_dir, tlauncher_dir, component):
+        try:
+            install_runtime(mc_dir, component, reporter=rep, jobs=jobs)
+        except Exception as exc:
+            runtime_warning = (
+                f"game installed, but Java runtime {component} could not be "
+                f"downloaded: {exc}"
+            )
+            rep.log("Warning: " + runtime_warning)
+
+    rep.log(f"Installed {version_id}.")
+    return InstallResult(id=version_id, runtime_warning=runtime_warning)
+
+
+# ---------------------------------------------------------------------------
+# Horizon (Minecraft Rust Edition)
+# ---------------------------------------------------------------------------
+
+
+def horizon_data_home() -> Path:
+    base = os.environ.get("XDG_DATA_HOME")
+    return (Path(base) if base else Path.home() / ".local" / "share")
+
+
+def horizon_launcher_home() -> Path:
+    override = os.environ.get("HORIZON_LAUNCHER_HOME")
+    if override:
+        return Path(override).expanduser()
+    return horizon_data_home() / "horizon-launcher"
+
+
+def horizon_game_home() -> Path:
+    override = os.environ.get("HORIZON_HOME")
+    if override:
+        return Path(override).expanduser()
+    return horizon_data_home() / "horizon"
+
+
+def natural_key(text: str) -> list[tuple[int, object]]:
+    """Sort version tags the way `sort -V` does."""
+    return [
+        (0, int(part)) if part.isdigit() else (1, part)
+        for part in re.split(r"(\d+)", text)
+    ]
+
+
+def horizon_versions() -> list[dict]:
+    """Installed Horizon builds, newest first."""
+    versions_dir = horizon_launcher_home() / "versions"
+    if not versions_dir.is_dir():
+        return []
+    items: list[dict] = []
+    for path in versions_dir.iterdir():
+        try:
+            if not path.is_dir():
+                continue
+        except OSError:
+            continue
+        client = path / "horizon-client"
+        if not client.is_file():
+            continue
+
+        resources = None
+        resources_root = path / ".local" / "horizon-client"
+        try:
+            candidates = sorted(
+                (entry for entry in resources_root.iterdir() if entry.is_dir()),
+                key=lambda entry: natural_key(entry.name),
+                reverse=True,
+            )
+        except OSError:
+            candidates = []
+        if candidates and (candidates[0] / "horizon-resources.json").is_file():
+            resources = candidates[0]
+
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        items.append(
+            {
+                "tag": path.name,
+                "path": path,
+                "client": client,
+                "resources": resources,
+                "prepared": resources is not None,
+                "mtime": mtime,
+            }
+        )
+    items.sort(key=lambda item: natural_key(item["tag"]), reverse=True)
+    return items
+
+
+def horizon_release_date(tag: str, mtime: float) -> str:
+    """Use the date in nightly tags, otherwise the install date."""
+    match = re.search(r"\d{4}-\d{2}-\d{2}", tag)
+    if match:
+        return match.group(0)
+    return time.strftime("%Y-%m-%d", time.localtime(mtime))
+
+
+def horizon_selected_tag() -> str:
+    try:
+        data = json.loads(
+            (horizon_launcher_home() / "settings.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return ""
+    return str(data.get("selected") or "") if isinstance(data, dict) else ""
+
+
+def horizon_resolve_tag(wanted: str | None) -> str | None:
+    versions = horizon_versions()
+    if not versions:
+        return None
+    if not wanted or wanted.lower() in ("horizon", "rust", "latest"):
+        selected = horizon_selected_tag()
+        for item in versions:
+            if item["tag"] == selected:
+                return item["tag"]
+        return versions[0]["tag"]
+    for item in versions:
+        if item["tag"] == wanted:
+            return item["tag"]
+    for item in versions:
+        if item["tag"].lower() == wanted.lower():
+            return item["tag"]
+    return None
+
+
+def horizon_play_path() -> Path | None:
+    found = shutil.which("horizon-play")
+    if found:
+        return Path(found).resolve()
+    candidate = Path.home() / ".local" / "bin" / "horizon-play"
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return candidate.resolve()
+    return None
+
+
+def launch_horizon(opts: "Options", wanted: str | None, dry_run: bool = False) -> int:
+    versions = horizon_versions()
+    if not versions:
+        raise McError(
+            "no Horizon (Rust Edition) versions found in "
+            f"{horizon_launcher_home() / 'versions'}; install one with horizon-tui"
+        )
+    tag = horizon_resolve_tag(wanted)
+    if not tag:
+        raise McError(f"Horizon version {wanted!r} is not installed")
+    item = next((entry for entry in versions if entry["tag"] == tag), None)
+    if item is None:
+        raise McError(f"Horizon version {tag!r} is not installed")
+    if not item["prepared"]:
+        raise McError(
+            f"Horizon {tag} is not prepared; run horizon-tui, select it and press Prepare"
+        )
+    play = horizon_play_path()
+    if play is None:
+        raise McError(
+            "horizon-play was not found; install it in ~/.local/bin or add it to PATH"
+        )
+
+    command = [str(play), "--version", tag]
+    if opts.name and opts.name != "Player":
+        command += ["--name", opts.name]
+
+    game_args: list[str] = []
+    if opts.width and opts.height:
+        game_args += ["--width", str(opts.width), "--height", str(opts.height)]
+    if opts.fullscreen:
+        game_args.append("--fullscreen")
+    if game_args or opts.extra:
+        command.append("--")
+        command += game_args
+        command += opts.extra
+
+    if dry_run:
+        print(shlex.join(command))
+        return 0
+
+    print(f"version : Horizon {tag}")
+    if opts.name and opts.name != "Player":
+        print(f"user    : {opts.name}")
+    print(f"game dir: {horizon_game_home()}")
+    if opts.width and opts.height:
+        print(f"window  : {opts.width}x{opts.height}")
+    if opts.fullscreen:
+        print("mode    : fullscreen")
+    sys.stdout.flush()
+    os.execv(str(play), command)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Launching
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Options:
+    mc_dir: Path
+    tlauncher_dir: Path
+    game_dir: Path
+    name: str
+    memory_min: str = "512M"
+    memory_max: str = "2816M"
+    fullscreen: bool = False
+    width: int | None = None
+    height: int | None = None
+    java: str | None = None
+    extra: list[str] = field(default_factory=list)
+    jobs: int = 8
+    snapshots: bool = False
+    auto_runtime: bool = True
+
+
+def parse_memory(value: str) -> str:
+    text = value.strip().upper()
+    if re.fullmatch(r"\d+[MG]", text):
+        return text
+    if re.fullmatch(r"\d+", text):
+        return text + "M"
+    raise argparse.ArgumentTypeError("memory must look like 2048M, 2G or 2048")
+
+
+def memory_mib(value: str) -> int:
+    text = parse_memory(value)
+    if text.endswith("G"):
+        return int(text[:-1]) * 1024
+    return int(text[:-1])
+
+
+def build_command(
+    opts: Options,
+    version_id: str,
+    version: dict,
+    chain: list[str],
+    java: Path,
+) -> list[str]:
+    custom_resolution = bool(opts.width and opts.height)
+    features = {
+        "is_demo_user": False,
+        "has_custom_resolution": custom_resolution,
+        "has_quick_plays_support": False,
+        "is_quick_play_singleplayer": False,
+        "is_quick_play_multiplayer": False,
+        "is_quick_play_realms": False,
+    }
+
+    classpath: list[str] = []
+    missing: list[Path] = []
+    for library in version.get("libraries") or []:
+        if not rules_allow(library.get("rules"), features):
+            continue
+        downloads = library.get("downloads") or {}
+        if library.get("natives") and "downloads" in library and not downloads.get("artifact"):
+            # Natives-only entry: the classifier jar is extracted, not put on
+            # the classpath, and there is no base artifact to load.
+            continue
+        path = library_path(opts.mc_dir, library)
+        if path.is_file():
+            classpath.append(str(path))
+        else:
+            missing.append(path)
+
+    game_jar = version_jar(opts.mc_dir, version_id, version, chain)
+    if not game_jar.is_file():
+        missing.append(game_jar)
+    else:
+        classpath.append(str(game_jar))
+
+    if missing:
+        lines = "\n  ".join(str(path) for path in missing[:12])
+        if len(missing) > 12:
+            lines += f"\n  ... and {len(missing) - 12} more"
+        raise McError(
+            f"version {version_id!r} is missing files (try reinstalling it):\n  {lines}"
+        )
+
+    version_dir = opts.mc_dir / "versions" / version_id
+    natives_dir = version_dir / "natives"
+    if (version.get("libraries") or []) and any(
+        library.get("natives") for library in version.get("libraries") or []
+    ):
+        _extract_natives(opts.mc_dir, version_dir, version)
+
+    assets_index_id = (
+        (version.get("assetIndex") or {}).get("id") or version.get("assets") or ""
+    )
+    assets_root = opts.mc_dir / "assets"
+    game_assets = assets_root
+    if assets_index_id in ("legacy", "pre-1.6"):
+        virtual = assets_root / "virtual" / str(assets_index_id)
+        if virtual.is_dir():
+            game_assets = virtual
+
+    uuid_dashed = offline_uuid(opts.name)
+    replacements = {
+        "auth_player_name": opts.name,
+        "version_name": version_id,
+        "game_directory": str(opts.game_dir),
+        "assets_root": str(assets_root),
+        "game_assets": str(game_assets),
+        "assets_index_name": str(assets_index_id),
+        "auth_uuid": uuid_dashed.replace("-", ""),
+        "auth_access_token": "0",
+        "auth_session": f"token:0:{uuid_dashed.replace('-', '')}",
+        "auth_xuid": "",
+        "clientid": "",
+        "user_type": "legacy",
+        "user_properties": "{}",
+        "version_type": str(version.get("type") or "release"),
+        "natives_directory": str(natives_dir),
+        "launcher_name": APP,
+        "launcher_version": VERSION,
+        "classpath": os.pathsep.join(classpath),
+        "classpath_separator": os.pathsep,
+        "resolution_width": str(opts.width or ""),
+        "resolution_height": str(opts.height or ""),
+        "quickPlayPath": "",
+        "quickPlaySingleplayer": "",
+        "quickPlayMultiplayer": "",
+        "quickPlayRealms": "",
+    }
+
+    def expand(value: str) -> str:
+        for key, replacement in replacements.items():
+            value = value.replace("${" + key + "}", str(replacement))
+        return value
+
+    arguments = version.get("arguments") or {}
+    if arguments:
+        jvm_args = collect_args(arguments.get("jvm"), features)
+        game_args = collect_args(arguments.get("game"), features)
+    else:
+        jvm_args = [
+            f"-Djava.library.path={natives_dir}",
+            "-Dminecraft.launcher.brand=${launcher_name}",
+            "-Dminecraft.launcher.version=${launcher_version}",
+            "-cp",
+            "${classpath}",
+        ]
+        legacy_args = str(version.get("minecraftArguments") or "")
+        game_args = shlex.split(legacy_args) if legacy_args else []
+        if opts.width and opts.height:
+            game_args += ["--width", str(opts.width), "--height", str(opts.height)]
+
+    jvm_args = [expand(argument) for argument in jvm_args]
+    game_args = [expand(argument) for argument in game_args]
+
+    if opts.fullscreen and "--fullscreen" not in game_args:
+        game_args.append("--fullscreen")
+
+    if not any(arg == "-cp" or arg == "-classpath" for arg in jvm_args):
+        jvm_args += ["-cp", os.pathsep.join(classpath)]
+
+    command: list[str] = [str(java)]
+    command += [
+        f"-Xms{opts.memory_min}",
+        f"-Xmx{opts.memory_max}",
+        "-Dfile.encoding=UTF-8",
+    ]
+    command += jvm_args
+    main_class = version.get("mainClass")
+    if not main_class:
+        raise McError(f"version {version_id!r} has no mainClass")
+    command.append(str(main_class))
+    command += game_args
+    command += opts.extra
+
+    unresolved = sorted(
+        {
+            token
+            for token in command
+            if isinstance(token, str) and "${" in token
+        }
+    )
+    if unresolved:
+        print(
+            f"{APP}: warning: unresolved placeholders in command: {unresolved}",
+            file=sys.stderr,
+        )
+    return command
+
+
+def launch(opts: Options, version_id: str | None, dry_run: bool = False) -> int:
+    default_version = ""
+    props = read_properties(opts.tlauncher_dir / "legacy.properties")
+    default_version = props.get("login.version", "")
+    version_id = find_version(opts.mc_dir, version_id, default_version)
+    version, chain = load_version(opts.mc_dir, version_id)
+
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,16}", opts.name):
+        raise McError("offline name must be 1-16 letters, digits or underscores")
+
+    java, warning = choose_java(
+        opts.mc_dir, opts.tlauncher_dir, version, opts.java
+    )
+    if warning:
+        print(f"{APP}: warning: {warning}", file=sys.stderr)
+    if not java:
+        raise McError("no Java runtime available")
+
+    command = build_command(opts, version_id, version, chain, java)
+
+    if dry_run:
+        print(shlex.join(command))
+        return 0
+
+    print(f"version : {version_id}")
+    print(f"user    : {opts.name} ({offline_uuid(opts.name)})")
+    print(f"java    : {java}")
+    print(f"game dir: {opts.game_dir}")
+    sys.stdout.flush()
+
+    os.chdir(opts.game_dir)
+    os.execv(str(java), command)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=APP,
+        description=(
+            "Offline Minecraft launcher (Java Edition + Horizon) with a TUI "
+            "and version installer."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Without arguments the TUI starts.  Everything after -- is passed\n"
+            "to the game, e.g.  mc-offline -v 26.3 -- --demo\n"
+            "Rust Edition: mc-offline --horizon (install/update with horizon-tui)\n"
+            "Settings: ~/.config/mc-offline/settings.json (press c in the TUI)\n"
+        ),
+    )
+    parser.add_argument("-v", "--version", help="installed version to start")
+    parser.add_argument(
+        "-n",
+        "--name",
+        help="offline player name (default: from legacy.properties)",
+    )
+    parser.add_argument(
+        "-m",
+        "--memory",
+        "--memory-max",
+        type=parse_memory,
+        default=None,
+        help="max heap, e.g. 4G (default: from settings, 2816M)",
+    )
+    parser.add_argument(
+        "--memory-min",
+        type=parse_memory,
+        default=None,
+        help="initial heap (default: from settings, 512M)",
+    )
+    parser.add_argument("-g", "--game-dir", help="game directory (default: ~/.minecraft)")
+    parser.add_argument(
+        "--minecraft-dir", help="Minecraft root directory (default: ~/.minecraft)"
+    )
+    parser.add_argument(
+        "--tlauncher-dir",
+        help="Legacy Launcher data directory (default: ~/.tlauncher)",
+    )
+    parser.add_argument("--java", help="override the Java executable")
+    parser.add_argument("--width", type=int, help="game window width")
+    parser.add_argument("--height", type=int, help="game window height")
+    parser.add_argument(
+        "--fullscreen",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="start fullscreen (--no-fullscreen overrides the setting)",
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true", help="print the command instead of running it"
+    )
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        help="list installed Java and Horizon versions and exit",
+    )
+    parser.add_argument(
+        "--available",
+        action="store_true",
+        help="list versions available from Mojang and exit",
+    )
+    parser.add_argument(
+        "--install", metavar="VERSION", help="install a version from Mojang"
+    )
+    parser.add_argument(
+        "--install-latest",
+        action="store_true",
+        help="install the newest release (or snapshot with --snapshots)",
+    )
+    parser.add_argument(
+        "--install-runtime",
+        action="store_true",
+        help="download the Java runtime needed by the selected version",
+    )
+    parser.add_argument(
+        "--no-runtime",
+        dest="auto_runtime",
+        action="store_false",
+        default=None,
+        help="do not download a missing Java runtime automatically",
+    )
+    parser.add_argument(
+        "--horizon",
+        action="store_true",
+        help="start Horizon, the Minecraft Rust Edition client",
+    )
+    parser.add_argument(
+        "--refresh", action="store_true", help="refresh the cached version list"
+    )
+    parser.add_argument(
+        "--snapshots",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "include snapshots in --available/--install-latest "
+            "(--no-snapshots overrides the setting)"
+        ),
+    )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=None,
+        help="parallel downloads (default: from settings, 8)",
+    )
+    parser.add_argument("--tui", action="store_true", help="force the interactive TUI")
+    parser.add_argument(
+        "--no-tui", action="store_true", help="never start the interactive TUI"
+    )
+    parser.add_argument(
+        "--debug", action="store_true", help="show a traceback on errors"
+    )
+    parser.add_argument(
+        "--show-settings",
+        action="store_true",
+        help="print the settings file and exit",
+    )
+    return parser
+
+
+def make_options(args: argparse.Namespace, props: dict[str, str]) -> Options:
+    mc_dir = (
+        Path(args.minecraft_dir).expanduser()
+        if args.minecraft_dir
+        else Path.home() / ".minecraft"
+    )
+    tlauncher_dir = (
+        Path(args.tlauncher_dir).expanduser()
+        if args.tlauncher_dir
+        else Path.home() / ".tlauncher"
+    )
+    if args.game_dir:
+        game_dir = Path(args.game_dir).expanduser()
+    elif args.minecraft_dir:
+        game_dir = mc_dir
+    else:
+        configured = props.get("minecraft.gamedir")
+        game_dir = Path(configured).expanduser() if configured else mc_dir
+
+    name = args.name or props.get("login.account") or "Player"
+
+    settings = load_settings()
+    memory_max = args.memory or settings["memory_max"]
+    memory_min = args.memory_min or settings["memory_min"]
+    if memory_mib(memory_min) > memory_mib(memory_max):
+        raise McError("minimum memory cannot be larger than maximum memory")
+
+    width = args.width if args.width is not None else settings["width"]
+    height = args.height if args.height is not None else settings["height"]
+    fullscreen = (
+        args.fullscreen if args.fullscreen is not None else settings["fullscreen"]
+    )
+    snapshots = (
+        args.snapshots if args.snapshots is not None else settings["snapshots"]
+    )
+    jobs = args.jobs if args.jobs is not None else settings["jobs"]
+    auto_runtime = (
+        args.auto_runtime
+        if args.auto_runtime is not None
+        else settings["auto_runtime"]
+    )
+
+    return Options(
+        mc_dir=mc_dir,
+        tlauncher_dir=tlauncher_dir,
+        game_dir=game_dir,
+        name=name,
+        memory_min=memory_min,
+        memory_max=memory_max,
+        fullscreen=bool(fullscreen),
+        width=width,
+        height=height,
+        java=args.java,
+        jobs=max(1, min(64, int(jobs))),
+        snapshots=bool(snapshots),
+        auto_runtime=bool(auto_runtime),
+    )
+
+
+def print_installed(mc_dir: Path) -> int:
+    versions = installed_versions(mc_dir)
+    horizon = horizon_versions()
+    if not versions and not horizon:
+        print(f"no installed versions in {mc_dir / 'versions'}")
+        return 1
+
+    rows: list[tuple[str, str, str, str]] = []
+    for item in versions:
+        component = required_component(item["version"]) or "system"
+        rows.append(
+            (
+                item["release_time"][:10],
+                item["id"],
+                item["type"],
+                component,
+            )
+        )
+    for item in horizon:
+        released = horizon_release_date(str(item["tag"]), float(item["mtime"]))
+        state = "prepared" if item["prepared"] else "not prepared"
+        rows.append((released, item["tag"], "rust", state))
+    rows.sort(key=lambda row: (row[0], row[1].lower()), reverse=True)
+
+    print(f"{'VERSION':32}  {'TYPE':10}  {'JAVA':22}  RELEASED")
+    for released, version, kind, java in rows:
+        print(f"{version:32}  {kind:10}  {java:22}  {released}")
+    return 0
+
+
+def print_available(mc_dir: Path, manifest: dict, snapshots: bool) -> int:
+    installed = {item["id"] for item in installed_versions(mc_dir)}
+    entries = manifest_entries(manifest)
+    shown = 0
+    for entry in entries:
+        if entry.type != "release" and not (snapshots and entry.type == "snapshot"):
+            continue
+        if entry.id in installed:
+            continue
+        marker = "" if entry.type == "release" else "  [snapshot]"
+        print(f"{entry.id:24}  {entry.release_time[:10]}{marker}")
+        shown += 1
+    if shown == 0:
+        print("no matching versions available")
+    return 0
+
+
+def install_cli(
+    opts: Options, version_id: str, fetch_runtime: bool, reporter: Reporter
+) -> int:
+    result = install_version(
+        opts.mc_dir,
+        opts.tlauncher_dir,
+        version_id,
+        reporter=reporter,
+        jobs=opts.jobs,
+        fetch_runtime=fetch_runtime,
+    )
+    if result.runtime_warning:
+        print(f"{APP}: warning: {result.runtime_warning}", file=sys.stderr)
+    print(f"Installed {result.id}.")
+    return 0
+
+
+def install_runtime_cli(opts: Options, version_id: str | None, reporter: Reporter) -> int:
+    manifest = load_manifest(reporter=reporter)
+    wanted = version_id
+    if not wanted:
+        props = read_properties(opts.tlauncher_dir / "legacy.properties")
+        wanted = props.get("login.version") or None
+    if not wanted:
+        raise McError("select a version with -v")
+
+    version_data: dict | None = None
+    if version_complete(opts.mc_dir, wanted):
+        version_data, _ = load_version(opts.mc_dir, wanted)
+    else:
+        entry = find_entry(manifest, wanted)
+        version_data = _version_data_from_entry(entry)
+        parent_id = version_data.get("inheritsFrom")
+        if parent_id and version_complete(opts.mc_dir, str(parent_id)):
+            parent, _ = load_version(opts.mc_dir, str(parent_id))
+            version_data = merge_versions(parent, version_data)
+
+    component = required_component(version_data or {})
+    if not component:
+        raise McError(f"version {wanted!r} does not specify a Java runtime")
+    java = install_runtime(opts.mc_dir, component, reporter=reporter, jobs=opts.jobs)
+    print(f"Java runtime ready: {java}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# TUI
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class LaunchTarget:
+    kind: str
+    id: str
+
+
+@dataclass
+class InstalledItem:
+    id: str
+    type: str
+    release_time: str
+    component: str | None
+    java_ok: bool
+    java_label: str
+    kind: str = "java"
+    tag: str | None = None
+    prepared: bool = True
+
+
+@dataclass
+class RemoteItem:
+    entry: VersionEntry
+
+
+class Ui:
+    TYPE_MODES = (
+        ("releases", {"release"}),
+        ("rel+snap", {"release", "snapshot"}),
+        ("all", None),
+    )
+
+    def __init__(self, screen, opts: Options) -> None:
+        import curses
+
+        self.curses = curses
+        self.screen = screen
+        self.opts = opts
+        self.events: queue.Queue = queue.Queue()
+        self.manifest: dict | None = None
+        self.manifest_loading = False
+        self.manifest_error = ""
+        self.installed: list[InstalledItem] = []
+        self.remote: list[RemoteItem] = []
+        self.focus = 0
+        self.selection = ["", ""]
+        self.offsets = [0, 0]
+        self.filter_text = ""
+        self.type_mode = 1 if opts.snapshots else 0
+        self.task: dict | None = None
+        self.status = ""
+        self.result: LaunchTarget | None = None
+        self.running = True
+        self.logs: list[str] = []
+        self._default_version = read_properties(
+            opts.tlauncher_dir / "legacy.properties"
+        ).get("login.version", "")
+        self._init_colors()
+
+        cached = read_manifest_cache()
+        if cached:
+            self.manifest = cached
+        self.refresh_installed()
+        self.refresh_remote()
+        if not self.installed:
+            self.focus = 1 if self.remote else 0
+        self.refresh_manifest(force=False)
+
+    # -- setup ---------------------------------------------------------
+
+    def _init_colors(self) -> None:
+        curses = self.curses
+        try:
+            curses.start_color()
+            curses.use_default_colors()
+            curses.init_pair(1, curses.COLOR_CYAN, -1)
+            curses.init_pair(2, curses.COLOR_YELLOW, -1)
+            curses.init_pair(3, curses.COLOR_RED, -1)
+            curses.init_pair(4, curses.COLOR_GREEN, -1)
+            curses.init_pair(5, curses.COLOR_BLUE, -1)
+        except curses.error:
+            pass
+
+    def attr(self, pair: int, extra: int = 0) -> int:
+        curses = self.curses
+        if curses.has_colors():
+            return curses.color_pair(pair) | extra
+        return extra
+
+    def _size(self) -> tuple[int, int]:
+        return self.screen.getmaxyx()
+
+    # -- data ----------------------------------------------------------
+
+    def refresh_installed(self) -> None:
+        items: list[InstalledItem] = []
+        for info in installed_versions(self.opts.mc_dir):
+            component = required_component(info["version"])
+            java_ok = component is None or local_java(
+                self.opts.mc_dir, self.opts.tlauncher_dir, component
+            ) is not None
+            major = (info["version"].get("javaVersion") or {}).get("majorVersion")
+            java_label = f"Java {major}" if major else (component or "system")
+            items.append(
+                InstalledItem(
+                    id=info["id"],
+                    type=info["type"],
+                    release_time=info["release_time"],
+                    component=component,
+                    java_ok=java_ok,
+                    java_label=java_label,
+                )
+            )
+        for info in horizon_versions():
+            tag = str(info["tag"])
+            prepared = bool(info["prepared"])
+            items.append(
+                InstalledItem(
+                    id=f"Horizon {tag}",
+                    type="rust",
+                    release_time=horizon_release_date(tag, float(info["mtime"])),
+                    component=None,
+                    java_ok=prepared,
+                    java_label="prepared" if prepared else "not prepared",
+                    kind="horizon",
+                    tag=tag,
+                    prepared=prepared,
+                )
+            )
+        items.sort(
+            key=lambda item: (item.release_time, item.id.lower()), reverse=True
+        )
+        self.installed = items
+
+        ids = [item.id for item in items]
+        if self.selection[0] not in ids:
+            preferred = self._default_version
+            if preferred in ids:
+                self.selection[0] = preferred
+            elif ids:
+                self.selection[0] = ids[0]
+            else:
+                self.selection[0] = ""
+        self.refresh_remote()
+
+    def refresh_remote(self) -> None:
+        if not self.manifest:
+            self.remote = []
+            return
+        installed = {item.id for item in self.installed}
+        allowed = self.TYPE_MODES[self.type_mode][1]
+        query = self.filter_text.lower().strip()
+        items: list[RemoteItem] = []
+        for entry in manifest_entries(self.manifest):
+            if entry.id in installed:
+                continue
+            if allowed is not None and entry.type not in allowed:
+                continue
+            if query and query not in entry.id.lower():
+                continue
+            items.append(RemoteItem(entry=entry))
+        self.remote = items
+        ids = [item.entry.id for item in items]
+        if self.selection[1] not in ids:
+            self.selection[1] = ids[0] if ids else ""
+
+    def refresh_manifest(self, force: bool) -> None:
+        if self.manifest_loading:
+            return
+        self.manifest_loading = True
+        if force:
+            self.status = "Refreshing version list..."
+
+        def worker() -> None:
+            try:
+                data = load_manifest(force=force)
+            except Exception as exc:
+                self.events.put(("manifest_error", str(exc)))
+            else:
+                self.events.put(("manifest", data))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def set_manifest(self, data: dict) -> None:
+        self.manifest = data
+        self.manifest_error = ""
+        self.manifest_loading = False
+        self.refresh_remote()
+
+    # -- list helpers --------------------------------------------------
+
+    def current_items(self):
+        return self.installed if self.focus == 0 else self.remote
+
+    def current_ids(self) -> list[str]:
+        if self.focus == 0:
+            return [item.id for item in self.installed]
+        return [item.entry.id for item in self.remote]
+
+    def selected_index(self) -> int:
+        ids = self.current_ids()
+        try:
+            return ids.index(self.selection[self.focus])
+        except ValueError:
+            return 0 if ids else -1
+
+    def move(self, delta: int) -> None:
+        ids = self.current_ids()
+        if not ids:
+            return
+        index = max(0, min(len(ids) - 1, self.selected_index() + delta))
+        self.selection[self.focus] = ids[index]
+
+    def move_end(self, last: bool) -> None:
+        ids = self.current_ids()
+        if not ids:
+            return
+        self.selection[self.focus] = ids[-1 if last else 0]
+
+    def ensure_visible(self, height: int) -> None:
+        index = self.selected_index()
+        if index < 0:
+            return
+        offset = self.offsets[self.focus]
+        if index < offset:
+            self.offsets[self.focus] = index
+        elif index >= offset + height:
+            self.offsets[self.focus] = index - height + 1
+
+    # -- tasks ---------------------------------------------------------
+
+    def start_install(self, version_id: str) -> None:
+        if self.task:
+            return
+        self.task = {
+            "kind": "install",
+            "id": version_id,
+            "label": f"Installing {version_id}",
+            "progress": None,
+            "launch_after": False,
+        }
+        self.logs = []
+        self.status = f"Installing {version_id}..."
+
+        def worker() -> None:
+            reporter = QueueReporter(self.events)
+            try:
+                result = install_version(
+                    self.opts.mc_dir,
+                    self.opts.tlauncher_dir,
+                    version_id,
+                    reporter=reporter,
+                    jobs=self.opts.jobs,
+                    fetch_runtime=self.opts.auto_runtime,
+                )
+            except Exception as exc:
+                self.events.put(("task_done", False, version_id, str(exc), None))
+            else:
+                self.events.put(
+                    ("task_done", True, version_id, None, result.runtime_warning)
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def start_runtime(self, version_id: str, component: str, launch_after: bool) -> None:
+        if self.task:
+            return
+        self.task = {
+            "kind": "runtime",
+            "id": version_id,
+            "label": f"Java runtime {component}",
+            "progress": None,
+            "launch_after": launch_after,
+        }
+        self.logs = []
+        self.status = f"Downloading Java runtime {component}..."
+
+        def worker() -> None:
+            reporter = QueueReporter(self.events)
+            try:
+                install_runtime(
+                    self.opts.mc_dir,
+                    component,
+                    reporter=reporter,
+                    jobs=self.opts.jobs,
+                )
+            except Exception as exc:
+                self.events.put(("task_done", False, version_id, str(exc), None))
+            else:
+                self.events.put(("task_done", True, version_id, None, None))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def poll_events(self) -> None:
+        while True:
+            try:
+                event = self.events.get_nowait()
+            except queue.Empty:
+                break
+            kind = event[0]
+            if kind == "manifest":
+                self.set_manifest(event[1])
+            elif kind == "manifest_error":
+                self.manifest_loading = False
+                self.manifest_error = event[1]
+                if not self.manifest:
+                    self.status = "Version list unavailable - press r to retry"
+            elif kind == "progress":
+                if self.task:
+                    self.task["progress"] = event[1]
+            elif kind == "log":
+                self.logs.append(str(event[1]))
+                self.logs = self.logs[-50:]
+                self.status = str(event[1])
+            elif kind == "task_done":
+                _, ok, version_id, error, warning = event
+                task = self.task or {}
+                self.task = None
+                self.refresh_installed()
+                if ok:
+                    self.selection[0] = version_id
+                    self.focus = 0
+                    if task.get("launch_after"):
+                        self.result = LaunchTarget("java", version_id)
+                        self.running = False
+                        return
+                    if warning:
+                        self.message(
+                            "Installed with a warning",
+                            [f"{version_id} is installed.", warning],
+                            error=False,
+                        )
+                    else:
+                        self.message(
+                            "Installation complete",
+                            [f"{version_id} is installed and ready to play."],
+                            error=False,
+                        )
+                else:
+                    lines = [str(error or "unknown error")]
+                    if self.logs:
+                        lines += ["", "Last messages:"] + self.logs[-4:]
+                    self.message("Installation failed", lines, error=True)
+                self.status = ""
+
+    # -- drawing -------------------------------------------------------
+
+    def _add(self, y: int, x: int, text: str, attr: int = 0, width: int | None = None) -> None:
+        height, cols = self._size()
+        if y < 0 or y >= height or x >= cols:
+            return
+        if width is None:
+            width = cols - x
+        width = max(0, min(width, cols - x))
+        if width <= 0:
+            return
+        try:
+            self.screen.addnstr(y, x, text, width - 1, attr)
+        except self.curses.error:
+            pass
+
+    def _fill(self, y: int, x: int, width: int, attr: int) -> None:
+        height, cols = self._size()
+        if y < 0 or y >= height or width <= 0:
+            return
+        width = min(width, cols - x)
+        if width <= 0:
+            return
+        try:
+            self.screen.addstr(y, x, " " * width, attr)
+        except self.curses.error:
+            pass
+
+    def _draw_list(
+        self,
+        x: int,
+        y: int,
+        width: int,
+        height: int,
+        items: list,
+        selected_id: str,
+        focused: bool,
+        formatter: Callable[[object], str],
+    ) -> None:
+        if height <= 0:
+            return
+
+        pane = 0 if items is self.installed else 1
+        offset = self.offsets[pane]
+
+        ids = [item.id if pane == 0 else item.entry.id for item in items]
+        try:
+            selected_index = ids.index(selected_id)
+        except ValueError:
+            selected_index = -1
+        if pane == self.focus:
+            if selected_index >= 0:
+                if selected_index < offset:
+                    offset = selected_index
+                elif selected_index >= offset + height:
+                    offset = selected_index - height + 1
+                self.offsets[pane] = offset
+
+        if not items:
+            if pane == 0:
+                message = "No versions installed"
+            elif self.manifest_error and not self.manifest:
+                message = "Version list unavailable - press r"
+            else:
+                message = "Loading version list..." if self.manifest_loading else "No matches"
+
+            self._add(y, x + 2, message, self.attr(5, self.curses.A_DIM), width - 2)
+            return
+
+        for row in range(height):
+            index = offset + row
+            if index >= len(items):
+                break
+            item = items[index]
+            text = formatter(item)
+            is_selected = index == selected_index
+            attr = 0
+            if is_selected:
+                if focused:
+                    attr = self.curses.A_REVERSE | self.curses.A_BOLD
+                else:
+                    attr = self.attr(1, self.curses.A_DIM)
+            self._fill(y + row, x, width, attr)
+            self._add(y + row, x, " " + text, attr, width)
+
+        if offset > 0:
+            self._add(y, x + width - 2, "^", self.attr(5))
+        if offset + height < len(items):
+            self._add(y + height - 1, x + width - 2, "v", self.attr(5))
+
+    def formatter_installed(self, item: InstalledItem) -> str:
+        if item.kind == "horizon":
+            suffix = "" if item.prepared else "  *"
+            return f"Horizon {item.tag}  rust  {item.java_label}{suffix}"
+        java = item.java_label
+        if item.component and not item.java_ok:
+            java += " *"
+        return f"{item.id}  {item.type}  {java}"
+
+    def formatter_remote(self, item: RemoteItem) -> str:
+        entry = item.entry
+        kind = "snap" if entry.type == "snapshot" else entry.type
+        return f"{entry.id}  {entry.release_time[:10]}  {kind}"
+
+    def render(self) -> None:
+        curses = self.curses
+        self.screen.erase()
+        height, cols = self._size()
+        if height < 12 or cols < 50:
+            self._add(
+                0,
+                0,
+                f"{APP}: terminal too small (need at least 50x12)",
+                self.attr(3, curses.A_BOLD),
+                cols,
+            )
+            try:
+                self.screen.refresh()
+            except curses.error:
+                pass
+            return
+
+        title = f" {APP} {VERSION} "
+        self._add(0, 0, title, curses.A_BOLD | self.attr(1), cols)
+        account = f"account: {self.opts.name}"
+        mode = self.TYPE_MODES[self.type_mode][0]
+        right = f"{account}   type: {mode}"
+        self._add(0, max(len(title) + 1, cols - len(right) - 1), right, self.attr(1), cols)
+
+        list_top = 2
+        list_bottom = height - 4
+        list_height = max(1, list_bottom - list_top)
+        left_width = max(28, min(cols - 30, int(cols * 0.46)))
+        divider = left_width
+        right_x = divider + 1
+        right_width = cols - right_x
+
+        installed_title = f"Installed ({len(self.installed)})"
+        remote_title = f"Available - {self.TYPE_MODES[self.type_mode][0]} ({len(self.remote)})"
+        if self.filter_text:
+            installed_title += f"  filter: {self.filter_text}"
+            remote_title += f"  filter: {self.filter_text}"
+        self._add(
+            1,
+            0,
+            installed_title,
+            curses.A_BOLD | (self.attr(4) if self.focus == 0 else 0),
+            left_width,
+        )
+        self._add(
+            1,
+            right_x,
+            remote_title,
+            curses.A_BOLD | (self.attr(4) if self.focus == 1 else 0),
+            right_width,
+        )
+
+        self._draw_list(
+            0,
+            list_top,
+            left_width,
+            list_height,
+            self.installed,
+            self.selection[0],
+            self.focus == 0,
+            self.formatter_installed,
+        )
+        self._draw_list(
+            right_x,
+            list_top,
+            right_width,
+            list_height,
+            self.remote,
+            self.selection[1],
+            self.focus == 1,
+            self.formatter_remote,
+        )
+
+        for row in range(list_top, list_bottom):
+            self._add(row, divider, "|", self.attr(5, curses.A_DIM), 2)
+
+        detail = ""
+        if self.focus == 0:
+            item = self.selected_installed()
+            if item:
+                if item.kind == "horizon":
+                    detail = f"Horizon {item.tag}  -  Rust Edition  -  "
+                    detail += "prepared" if item.prepared else "not prepared"
+                    if not item.prepared:
+                        detail += " (run horizon-tui to prepare)"
+                else:
+                    java = item.component or "system Java"
+                    if item.component and not item.java_ok:
+                        java += " (missing - Enter to download)"
+                    detail = f"{item.id}  -  {item.type}  -  {java}"
+        else:
+            item = self.selected_remote()
+            if item:
+                entry = item.entry
+                detail = f"{entry.id}  -  {entry.type}  -  released {entry.release_time[:10]}"
+
+        self._add(height - 4, 0, detail, self.attr(1), cols)
+
+        task = self.task
+        if task:
+            progress = task.get("progress") or {}
+            done = int(progress.get("done") or 0)
+            total = int(progress.get("total") or 0)
+            bytes_done = int(progress.get("bytes") or 0)
+            total_bytes = int(progress.get("total_bytes") or 0)
+            if total_bytes and bytes_done:
+                fraction = min(1.0, bytes_done / total_bytes)
+            else:
+                fraction = (done / total) if total else 0.0
+            bar_width = max(10, min(32, cols - 55))
+            filled = int(fraction * bar_width)
+            bar = "#" * filled + "-" * (bar_width - filled)
+            current = str(progress.get("current") or "")
+            text = f"{task['label']}: [{bar}] {fraction * 100:3.0f}%  {done}/{total}"
+            self._add(height - 3, 0, text, self.attr(2), cols)
+            if current:
+                self._add(height - 2, 0, f"  {current}", self.attr(5, curses.A_DIM), cols)
+        else:
+            status = self.status
+            if not status and self.logs:
+                status = self.logs[-1]
+            if status:
+                self._add(
+                    height - 3,
+                    0,
+                    status,
+                    self.attr(2 if "rror" not in status else 3),
+                    cols,
+                )
+
+        if task:
+            hint = "Installing... please wait"
+        elif self.focus == 0:
+            hint = (
+                "c settings  Tab pane  Up/Down move  Enter play  r refresh  "
+                "s types  / filter  ? help  q quit"
+            )
+        else:
+            hint = (
+                "c settings  Tab pane  Up/Down move  Enter install  i install  "
+                "r refresh  s types  / filter  ? help  q quit"
+            )
+        self._add(height - 1, 0, hint, curses.A_BOLD | self.attr(5), cols)
+
+        try:
+            self.screen.refresh()
+        except curses.error:
+            pass
+
+    def selected_installed(self) -> InstalledItem | None:
+        for item in self.installed:
+            if item.id == self.selection[0]:
+                return item
+        return None
+
+    def selected_remote(self) -> RemoteItem | None:
+        for item in self.remote:
+            if item.entry.id == self.selection[1]:
+                return item
+        return None
+
+    # -- dialogs -------------------------------------------------------
+
+    def _dialog_frame(
+        self, title: str, lines: list[str], error: bool = False
+    ) -> tuple[int, int, int, int]:
+        curses = self.curses
+        height, cols = self._size()
+        inner = list(lines)
+        width = min(
+            max([len(title) + 4] + [len(line) + 4 for line in inner] + [44]),
+            max(20, cols - 4),
+        )
+        box_height = min(len(inner) + 4, height - 2)
+        y = max(0, (height - box_height) // 2)
+        x = max(0, (cols - width) // 2)
+        self._fill(y, x, width, self.attr(5))
+        for row in range(box_height):
+            try:
+                self.screen.addstr(y + row, x, " " * width, self.attr(5))
+            except curses.error:
+                pass
+        self._add(y, x, "+" + "-" * (width - 2) + "+", self.attr(1, curses.A_BOLD))
+        self._add(
+            y,
+            x + 2,
+            f" {title} ",
+            self.attr(3 if error else 1, curses.A_BOLD),
+        )
+        for index, line in enumerate(inner[: box_height - 4]):
+            self._add(y + 2 + index, x + 2, line, self.attr(3 if error else 0), width - 4)
+        self._add(y + box_height - 1, x, "+" + "-" * (width - 2) + "+", self.attr(1))
+        return y, x, box_height, width
+
+    def message(self, title: str, lines: list[str], error: bool = False) -> None:
+        curses = self.curses
+        self.screen.timeout(-1)
+        try:
+            y, x, box_height, width = self._dialog_frame(title, lines, error=error)
+            prompt = "press any key"
+            self._add(
+                y + box_height - 2,
+                x + max(2, (width - len(prompt)) // 2),
+                prompt,
+                self.attr(5, curses.A_DIM),
+                width - 2,
+            )
+            self.screen.refresh()
+            while True:
+                key = self.screen.getch()
+                if key not in (-1, curses.KEY_RESIZE):
+                    break
+        finally:
+            self.screen.timeout(120)
+
+    def confirm(self, title: str, lines: list[str]) -> bool:
+        curses = self.curses
+        self.screen.timeout(-1)
+        try:
+            y, x, box_height, width = self._dialog_frame(title, lines)
+            prompt = "[y] yes    [n] no"
+            self._add(
+                y + box_height - 2,
+                x + max(2, (width - len(prompt)) // 2),
+                prompt,
+                self.attr(1, curses.A_BOLD),
+                width - 2,
+            )
+            self.screen.refresh()
+            while True:
+                key = self.screen.getch()
+                if key in (ord("y"), ord("Y")):
+                    return True
+                if key in (ord("n"), ord("N"), 27, ord("q")):
+                    return False
+        finally:
+            self.screen.timeout(120)
+
+    def prompt_filter(self) -> None:
+        curses = self.curses
+        height, cols = self._size()
+        self.screen.timeout(-1)
+        text = self.filter_text
+        try:
+            try:
+                curses.curs_set(1)
+            except curses.error:
+                pass
+            while True:
+                self._fill(height - 1, 0, cols, self.attr(5))
+                label = f"Filter (empty = none): {text}"
+                self._add(height - 1, 0, label, self.attr(1), cols)
+                self.screen.refresh()
+                key = self.screen.getch()
+                if key in (10, 13):
+                    self.filter_text = text.strip()
+                    break
+                if key == 27:
+                    break
+                if key in (curses.KEY_BACKSPACE, 127, 8):
+                    text = text[:-1]
+                elif 32 <= key < 127:
+                    text += chr(key)
+            self.refresh_remote()
+            self.selection[1] = self.remote[0].entry.id if self.remote else ""
+            self.offsets[1] = 0
+        finally:
+            try:
+                curses.curs_set(0)
+            except curses.error:
+                pass
+            self.screen.timeout(120)
+
+    def help(self) -> None:
+        self.message(
+            "Help",
+            [
+                "Tab / Left / Right   switch pane",
+                "Up / Down          move selection",
+                "PgUp / PgDn        move one page",
+                "Home / End         first / last",
+                "Enter              play (installed) or install (available)",
+                "i                  install selected available version",
+                "r                  refresh installed + Mojang version lists",
+                "s                  cycle: releases / +snapshots / all",
+                "/                  filter version names",
+                "c                  settings (memory, resolution, installer)",
+                "Esc / q            quit",
+                "",
+                "Launching is fully offline. Installing needs internet.",
+                "Horizon (Rust Edition) builds are listed too; install/update",
+                "them with horizon-tui, then launch them here.",
+            ],
+        )
+
+    # -- settings ------------------------------------------------------
+
+    def settings_rows(self) -> list[tuple[str, str]]:
+        width = str(self.opts.width) if self.opts.width else "auto"
+        height = str(self.opts.height) if self.opts.height else "auto"
+        return [
+            ("Min memory (-Xms)", self.opts.memory_min),
+            ("Max memory (-Xmx)", self.opts.memory_max),
+            ("Window width", width),
+            ("Window height", height),
+            ("Fullscreen", "on" if self.opts.fullscreen else "off"),
+            ("Include snapshots", "on" if self.opts.snapshots else "off"),
+            ("Parallel downloads", str(self.opts.jobs)),
+            ("Runtime auto-install", "on" if self.opts.auto_runtime else "off"),
+        ]
+
+    def render_settings(self, index: int) -> None:
+        curses = self.curses
+        self.screen.erase()
+        height, cols = self._size()
+        if height < 16 or cols < 50:
+            self._add(
+                0,
+                0,
+                f"{APP}: terminal too small (need at least 50x16)",
+                self.attr(3, curses.A_BOLD),
+                cols,
+            )
+            try:
+                self.screen.refresh()
+            except curses.error:
+                pass
+            return
+
+        title = f" {APP} settings "
+        self._add(0, 0, title, curses.A_BOLD | self.attr(1), cols)
+        self._add(
+            1,
+            0,
+            f"File: {settings_path()}",
+            self.attr(1, curses.A_DIM),
+            cols,
+        )
+
+        rows = self.settings_rows()
+        label_width = max(22, min(26, cols // 3))
+        top = 2
+        for number, (label, value) in enumerate(rows):
+            attr = (
+                curses.A_REVERSE | curses.A_BOLD if number == index else 0
+            )
+            self._fill(top + number, 1, max(10, cols - 2), attr)
+            self._add(top + number, 2, label, attr, label_width)
+            self._add(
+                top + number,
+                2 + label_width,
+                value,
+                attr,
+                max(1, cols - label_width - 3),
+            )
+
+        actions_top = top + len(rows) + 1
+        for offset, label in enumerate(("Save and close", "Cancel")):
+            number = len(rows) + offset
+            attr = (
+                curses.A_REVERSE | curses.A_BOLD if number == index else 0
+            )
+            self._fill(actions_top + offset, 1, max(10, cols - 2), attr)
+            self._add(actions_top + offset, 2, label, attr, cols - 3)
+
+        horizon = horizon_versions()
+        info_y = max(actions_top + 2, height - 4)
+        if horizon:
+            newest = horizon[0]
+            state = "prepared" if newest["prepared"] else "not prepared"
+            info = (
+                f"Rust Edition: {len(horizon)} build(s), newest "
+                f"{newest['tag']} ({state})"
+            )
+        else:
+            info = "Rust Edition: not installed (run horizon-tui to add one)"
+        self._add(info_y, 0, info, self.attr(5, curses.A_DIM), cols)
+        self._add(
+            info_y + 1,
+            0,
+            "Memory: Java only. Window: both editions.",
+            self.attr(5, curses.A_DIM),
+            cols,
+        )
+        hint = "Up/Down  Enter edit/toggle  s save  Esc cancel"
+        if self.status:
+            self._add(
+                height - 1, 0, self.status, curses.A_BOLD | self.attr(3), cols
+            )
+        else:
+            self._add(height - 1, 0, hint, curses.A_BOLD | self.attr(5), cols)
+        try:
+            self.screen.refresh()
+        except curses.error:
+            pass
+
+    def prompt_text(self, label: str, current: str) -> str | None:
+        curses = self.curses
+        height, cols = self._size()
+        self.screen.timeout(-1)
+        text = current
+        try:
+            try:
+                curses.curs_set(1)
+            except curses.error:
+                pass
+            while True:
+                self._fill(height - 1, 0, cols, self.attr(5))
+                self._add(
+                    height - 1,
+                    0,
+                    f"{label}: {text}   Enter=ok  Esc=cancel",
+                    self.attr(1),
+                    cols,
+                )
+                self.screen.refresh()
+                key = self.screen.getch()
+                if key in (10, 13):
+                    return text
+                if key == 27:
+                    return None
+                if key in (curses.KEY_BACKSPACE, 127, 8):
+                    text = text[:-1]
+                elif 32 <= key < 127:
+                    text += chr(key)
+        finally:
+            try:
+                curses.curs_set(0)
+            except curses.error:
+                pass
+            self.screen.timeout(120)
+
+    def edit_setting(self, index: int) -> None:
+        self.status = ""
+        if index == 0:
+            value = self.prompt_text(
+                "Minimum memory (512M, 2G, ...)", self.opts.memory_min
+            )
+            if value is None:
+                return
+            try:
+                parsed = parse_memory(value)
+            except argparse.ArgumentTypeError as exc:
+                self.status = str(exc)
+                return
+            if memory_mib(parsed) > memory_mib(self.opts.memory_max):
+                self.status = "Minimum memory cannot exceed maximum memory."
+                return
+            self.opts.memory_min = parsed
+            return
+
+        if index == 1:
+            value = self.prompt_text(
+                "Maximum memory (512M, 2G, ...)", self.opts.memory_max
+            )
+            if value is None:
+                return
+            try:
+                parsed = parse_memory(value)
+            except argparse.ArgumentTypeError as exc:
+                self.status = str(exc)
+                return
+            if memory_mib(parsed) < memory_mib(self.opts.memory_min):
+                self.status = "Maximum memory cannot be below minimum memory."
+                return
+            self.opts.memory_max = parsed
+            return
+
+        if index in (2, 3):
+            is_width = index == 2
+            label = "Window width" if is_width else "Window height"
+            current = getattr(self.opts, "width" if is_width else "height")
+            value = self.prompt_text(
+                f"{label} (empty = auto)", str(current or "")
+            )
+            if value is None:
+                return
+            value = value.strip()
+            if not value:
+                if is_width:
+                    self.opts.width = None
+                else:
+                    self.opts.height = None
+                return
+            try:
+                number = int(value)
+            except ValueError:
+                self.status = "Window size must be a positive number or empty."
+                return
+            if number < 1:
+                self.status = "Window size must be a positive number or empty."
+                return
+            if is_width:
+                self.opts.width = number
+            else:
+                self.opts.height = number
+            return
+
+        if index == 4:
+            self.opts.fullscreen = not self.opts.fullscreen
+            return
+
+        if index == 5:
+            self.opts.snapshots = not self.opts.snapshots
+            self.type_mode = 1 if self.opts.snapshots else 0
+            self.refresh_remote()
+            return
+
+        if index == 6:
+            value = self.prompt_text(
+                "Parallel downloads (1-64)", str(self.opts.jobs)
+            )
+            if value is None:
+                return
+            try:
+                jobs = int(value.strip())
+            except ValueError:
+                self.status = "Parallel downloads must be a number from 1 to 64."
+                return
+            if not 1 <= jobs <= 64:
+                self.status = "Parallel downloads must be a number from 1 to 64."
+                return
+            self.opts.jobs = jobs
+            return
+
+        if index == 7:
+            self.opts.auto_runtime = not self.opts.auto_runtime
+
+    def settings(self) -> None:
+        curses = self.curses
+        original = (
+            self.opts.memory_min,
+            self.opts.memory_max,
+            self.opts.width,
+            self.opts.height,
+            self.opts.fullscreen,
+            self.opts.snapshots,
+            self.opts.jobs,
+            self.opts.auto_runtime,
+        )
+        original_type_mode = self.type_mode
+        self.status = ""
+
+        def restore() -> None:
+            (
+                self.opts.memory_min,
+                self.opts.memory_max,
+                self.opts.width,
+                self.opts.height,
+                self.opts.fullscreen,
+                self.opts.snapshots,
+                self.opts.jobs,
+                self.opts.auto_runtime,
+            ) = original
+            self.type_mode = original_type_mode
+            self.refresh_remote()
+
+        rows = len(self.settings_rows())
+        index = 0
+        self.screen.timeout(-1)
+        try:
+            while True:
+                self.screen.timeout(-1)
+                self.render_settings(index)
+                key = self.screen.getch()
+                if key == -1:
+                    continue
+                if key == curses.KEY_RESIZE:
+                    self.screen.clearok(True)
+                    continue
+                if key in (27, ord("q")):
+                    restore()
+                    self.status = "Settings unchanged."
+                    return
+                if key == ord("s"):
+                    if self.save_settings_from_ui():
+                        return
+                    continue
+                if key in (curses.KEY_UP, ord("k")):
+                    index = (index - 1) % (rows + 2)
+                    continue
+                if key in (curses.KEY_DOWN, ord("j")):
+                    index = (index + 1) % (rows + 2)
+                    continue
+                if key in (curses.KEY_HOME, ord("g")):
+                    index = 0
+                    continue
+                if key in (curses.KEY_END, ord("G")):
+                    index = rows + 1
+                    continue
+                if key in (10, 13, 32):
+                    if index < rows:
+                        self.edit_setting(index)
+                        continue
+                    if index == rows:
+                        if self.save_settings_from_ui():
+                            return
+                        continue
+                    restore()
+                    self.status = "Settings unchanged."
+                    return
+        finally:
+            self.screen.timeout(120)
+
+    def save_settings_from_ui(self) -> bool:
+        try:
+            save_settings_file(self.opts)
+        except OSError as exc:
+            self.status = f"Cannot save settings: {exc}"
+            return False
+        self.status = f"Settings saved to {settings_path()}"
+        return True
+
+    # -- input ---------------------------------------------------------
+
+    def handle_key(self, key: int) -> None:
+        curses = self.curses
+        if key == -1:
+            return
+        if key == curses.KEY_RESIZE:
+            self.screen.clearok(True)
+            return
+        if self.task:
+            if key in (ord("q"), 27):
+                self.status = "Please wait for the current task to finish."
+            return
+
+        if key in (ord("q"), 27):
+            self.running = False
+            return
+        if key in (9, curses.KEY_RIGHT, curses.KEY_LEFT):
+            self.focus = 1 - self.focus
+            return
+        if key in (curses.KEY_UP, ord("k")):
+            self.move(-1)
+            return
+        if key in (curses.KEY_DOWN, ord("j")):
+            self.move(1)
+            return
+        if key == curses.KEY_PPAGE:
+            self.move(-10)
+            return
+        if key == curses.KEY_NPAGE:
+            self.move(10)
+            return
+        if key in (curses.KEY_HOME, ord("g")):
+            self.move_end(False)
+            return
+        if key in (curses.KEY_END, ord("G")):
+            self.move_end(True)
+            return
+        if key in (10, 13):
+            if self.focus == 0:
+                self.play_selected()
+            else:
+                self.install_selected()
+            return
+        if key == ord("i"):
+            self.install_selected()
+            return
+        if key == ord("r"):
+            self.refresh_installed()
+            self.refresh_manifest(force=True)
+            return
+        if key == ord("c"):
+            self.settings()
+            return
+        if key == ord("s"):
+            self.type_mode = (self.type_mode + 1) % len(self.TYPE_MODES)
+            self.opts.snapshots = self.type_mode != 0
+            self.refresh_remote()
+            return
+        if key == ord("/"):
+            self.prompt_filter()
+            return
+        if key == ord("?"):
+            self.help()
+            return
+
+    def play_selected(self) -> None:
+        item = self.selected_installed()
+        if not item:
+            self.message("Nothing selected", ["No installed version is selected."])
+            return
+        if item.kind == "horizon":
+            if not item.prepared:
+                self.message(
+                    "Rust Edition not prepared",
+                    [
+                        f"Horizon {item.tag} has no prepared resources.",
+                        "",
+                        "Run horizon-tui, select the build and press Prepare.",
+                    ],
+                    error=True,
+                )
+                return
+            self.result = LaunchTarget("horizon", item.tag or "")
+            self.running = False
+            return
+        if item.component and not local_java(
+            self.opts.mc_dir, self.opts.tlauncher_dir, item.component
+        ):
+            if not self.confirm(
+                "Java runtime missing",
+                [
+                    f"{item.id} needs Java runtime {item.component!r}.",
+                    "",
+                    "Download it now? This needs an internet connection.",
+                ],
+            ):
+                return
+            self.start_runtime(item.id, item.component, launch_after=True)
+            return
+        self.result = LaunchTarget("java", item.id)
+        self.running = False
+
+    def install_selected(self) -> None:
+        item = self.selected_remote()
+        if not item:
+            if self.focus == 0:
+                self.message(
+                    "Choose a version",
+                    [
+                        "Switch to the Available pane (Tab) and pick a version,",
+                        "or run: mc-offline --install <version>",
+                    ],
+                )
+            return
+        entry = item.entry
+        if not self.confirm(
+            "Install version",
+            [
+                f"Install {entry.id}?",
+                "",
+                f"Type: {entry.type}    Released: {entry.release_time[:10]}",
+                "Game files will be downloaded.",
+                "Missing Java runtime: "
+                + (
+                    "download automatically."
+                    if self.opts.auto_runtime
+                    else "leave it alone (install later with --install-runtime)."
+                ),
+            ],
+        ):
+            return
+        self.start_install(entry.id)
+
+    # -- main loop -----------------------------------------------------
+
+    def run(self) -> LaunchTarget | None:
+        curses = self.curses
+        self.screen.timeout(120)
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        while self.running:
+            self.poll_events()
+            if not self.running:
+                break
+            self.render()
+            try:
+                key = self.screen.getch()
+            except KeyboardInterrupt:
+                break
+            self.handle_key(key)
+        return self.result
+
+
+def run_tui(opts: Options) -> int:
+    try:
+        import curses
+    except ImportError:
+        raise McError("Python curses is not available; use --list/--version instead")
+
+    def start(screen):
+        ui = Ui(screen, opts)
+        return ui.run()
+
+    try:
+        result = curses.wrapper(start)
+    except curses.error as exc:
+        raise McError(f"cannot start TUI: {exc}") from exc
+
+    if result:
+        if result.kind == "horizon":
+            return launch_horizon(opts, result.id)
+        return launch(opts, result.id)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    extra: list[str] = []
+    if "--" in raw:
+        index = raw.index("--")
+        extra = raw[index + 1 :]
+        raw = raw[:index]
+
+    parser = build_parser()
+    args = parser.parse_args(raw)
+    if extra:
+        args.extra = extra
+    else:
+        args.extra = []
+
+    props = read_properties(
+        (Path(args.tlauncher_dir).expanduser() if args.tlauncher_dir else Path.home() / ".tlauncher")
+        / "legacy.properties"
+    )
+
+    try:
+        opts = make_options(args, props)
+        opts.extra = list(args.extra)
+
+        if args.show_settings:
+            print(f"settings: {settings_path()}")
+            print(json.dumps(load_settings(), indent=2))
+            return 0
+
+        if args.horizon and (args.install or args.install_latest or args.install_runtime):
+            raise McError("Rust Edition installs are handled by horizon-tui")
+
+        if args.refresh:
+            reporter = CliReporter()
+            manifest = load_manifest(force=True, reporter=reporter)
+            print(
+                f"Version list updated: {len(manifest_entries(manifest))} versions "
+                f"(latest release: {(manifest.get('latest') or {}).get('release', '?')})."
+            )
+            return 0
+
+        if args.install or args.install_latest:
+            reporter = CliReporter()
+            if args.install:
+                version_id = args.install
+            else:
+                manifest = load_manifest(force=False, reporter=reporter)
+                version_id = latest_entry(manifest, snapshots=opts.snapshots).id
+            if version_complete(opts.mc_dir, version_id):
+                print(f"{version_id} is already installed.")
+                return 0
+            return install_cli(
+                opts, version_id, fetch_runtime=opts.auto_runtime, reporter=reporter
+            )
+
+        if args.install_runtime:
+            reporter = CliReporter()
+            return install_runtime_cli(opts, args.version, reporter)
+
+        if args.list:
+            return print_installed(opts.mc_dir)
+
+        if args.available:
+            reporter = CliReporter()
+            manifest = load_manifest(reporter=reporter)
+            return print_available(opts.mc_dir, manifest, snapshots=opts.snapshots)
+
+        if args.horizon:
+            return launch_horizon(opts, args.version, dry_run=args.dry_run)
+
+        java_ids = [item["id"] for item in installed_versions(opts.mc_dir)]
+        if args.version and args.version not in java_ids and not any(
+            item.lower() == args.version.lower() for item in java_ids
+        ):
+            if horizon_resolve_tag(args.version):
+                return launch_horizon(opts, args.version, dry_run=args.dry_run)
+
+        wants_tui = args.tui or (
+            not args.no_tui
+            and not args.horizon
+            and sys.stdin.isatty()
+            and sys.stdout.isatty()
+            and not args.version
+            and not args.dry_run
+        )
+        if wants_tui:
+            return run_tui(opts)
+
+        if args.version or args.dry_run:
+            return launch(opts, args.version, dry_run=args.dry_run)
+
+        # Non-interactive default: show what is installed.
+        return print_installed(opts.mc_dir)
+    except KeyboardInterrupt:
+        print()
+        return 130
+    except McError as exc:
+        print(f"{APP}: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        if args.debug:
+            import traceback
+
+            traceback.print_exc()
+        else:
+            print(f"{APP}: unexpected error: {exc}", file=sys.stderr)
+            print(f"{APP}: rerun with --debug for details", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
