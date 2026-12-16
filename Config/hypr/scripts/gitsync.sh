@@ -42,9 +42,9 @@ if [[ "$answer" =~ ^[Yy]$ ]]; then
     read -rp "Write a custom commit message? [y/N] " custom_msg
     if [[ "$custom_msg" =~ ^[Yy]$ ]]; then
       read -rp "Enter commit message: " msg || true
-      git commit -m "${msg:-Update dotfiles: $(date '+%Y-%m-%d %I:%M')}"
+      git commit -m "${msg:-Update dotfiles: $(date '+%Y-%m-%d %H:%M')}"
     else
-      git commit -m "Update dotfiles: $(date '+%Y-%m-%d %I:%M')"
+      git commit -m "Update dotfiles: $(date '+%Y-%m-%d %H:%M')"
     fi
     echo
     echo "=== git pull ==="
