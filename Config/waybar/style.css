@@ -1,5 +1,15 @@
 @import "Colors/bw.css";
 
+/* Glass look: the bar surface is fully transparent and module "pills" use
+   translucent palette colors. The frosted blur is done by Hyprland via the
+   "waybar-blur" layer rule in ~/.config/hypr/mods/Windows_n_Workspaces.lua.
+   Pill/tooltip opacity lives in the @glass_* colors below; change them here
+   or via ~/.config/hypr/scripts/theme-menu.sh -> transparency. */
+
+@define-color glass_pill alpha(@bg, 0.30);
+@define-color glass_media alpha(@media_bg, 0.30);
+@define-color glass_tooltip alpha(@bg, 0.57);
+
 * {
   font-family: JetbrainsMono Nerd Font Propo;
   font-size: 10px;
@@ -13,9 +23,17 @@
   background: transparent;
 }
 
+/* Full-width frosted strip instead of floating pills? Uncomment:
+#waybar {
+  background-color: alpha(@bg, 0.14);
+  box-shadow: inset 0 -1px 0 alpha(@module_text, 0.08);
+}
+*/
+
 tooltip {
-  background-color: @bg;
-  border: 2px solid @tooltip_border;
+  background-color: @glass_tooltip;
+  border: 1px solid alpha(@tooltip_border, 0.45);
+  color: @module_text;
 }
 
 button {
@@ -26,7 +44,9 @@ button {
 #workspaces,
 #window {
   border-radius: 3px;
-  background: @bg;
+  background-color: @glass_pill;
+  box-shadow: inset 0 0 0 1px alpha(@module_text, 0.10),
+              inset 0 1px 0 rgba(255, 255, 255, 0.08);
   margin: 1px 0px;
 
 }
@@ -62,7 +82,9 @@ button {
 #pulseaudio,
 #custom-power,
 #tray {
-  background: @bg;
+  background-color: @glass_pill;
+  box-shadow: inset 0 0 0 1px alpha(@module_text, 0.10),
+              inset 0 1px 0 rgba(255, 255, 255, 0.08);
   border-radius: 3px;
   padding: 0rem 0.3rem;
   color: @module_text;
@@ -97,7 +119,7 @@ button {
 #clock {
   color: @clock_text;
   font-weight: bold;
-  border: 1px solid @tooltip_border;
+  border: 1px solid alpha(@tooltip_border, 0.45);
 }
 #clock.calendar-today {
   color: @tooltip_border;
@@ -111,12 +133,14 @@ button {
 #custom-notification.notification {
   color: @notification_text;
   padding: 0rem 0.1rem;
-  border: 1px solid @notification_text;
+  border: 1px solid alpha(@notification_text, 0.6);
   text-shadow: 0 0 4px @notification_text;
 }
 
 #custom-media {
-  background-color: @media_bg;
+  background-color: @glass_media;
+  box-shadow: inset 0 0 0 1px alpha(@media_text, 0.15),
+              inset 0 1px 0 rgba(255, 255, 255, 0.08);
   padding: 0 8px;
   color: @media_text;
   font-weight: bold;
@@ -146,7 +170,7 @@ button {
 }
 
 #custom-power {
-  background-color: @bg;
+  background-color: @glass_pill;
   color: @power_text;
 }
 

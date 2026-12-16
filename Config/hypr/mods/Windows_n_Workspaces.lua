@@ -149,3 +149,22 @@ hl.layer_rule({
 	blur = true,
 	ignore_alpha = 0.5,
 })
+
+-- Frosted glass for Waybar: blur behind translucent bar/module surfaces and
+-- tooltips. ignore_alpha = 0.0 keeps fully transparent pixels unblurred.
+hl.layer_rule({
+	name = "waybar-blur",
+	match = { namespace = "^waybar$" },
+	blur = true,
+	blur_popups = true,
+	ignore_alpha = 0.0,
+})
+
+-- Frosted glass for Rofi (launcher, dmenu, wallpaper picker, powermenu).
+-- Transparency comes from ~/.config/rofi/glass.rasi; Hyprland does the blur.
+hl.layer_rule({
+	name = "rofi-blur",
+	match = { namespace = "^rofi$" },
+	blur = true,
+	ignore_alpha = 0.0,
+})

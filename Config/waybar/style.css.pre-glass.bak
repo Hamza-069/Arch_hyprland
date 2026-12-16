@@ -1,0 +1,159 @@
+@import "Colors/bw.css";
+
+* {
+  font-family: JetbrainsMono Nerd Font Propo;
+  font-size: 10px;
+  min-height: 0;
+  border-radius: 3px;
+  margin: 0px 1px;
+}
+
+
+#waybar {
+  background: transparent;
+}
+
+tooltip {
+  background-color: @bg;
+  border: 2px solid @tooltip_border;
+}
+
+button {
+  background: transparent;
+  color: inherit;
+}
+
+#workspaces,
+#window {
+  border-radius: 3px;
+  background: @bg;
+  margin: 1px 0px;
+
+}
+
+#workspaces button {
+  border-radius: 3px;
+  color: @ws_text;
+  padding: 0.1rem 0.2rem;
+  transition: all 150ms ease;
+}
+
+#workspaces button.active {
+  color: @ws_active;
+  background: @ws_active_bg;
+  box-shadow: 0 0 5px @ws_active_shadow;
+}
+
+#workspaces button:hover {
+  background: @ws_hover;
+}
+
+#custom-toggle,
+#custom-weather,
+#backlight,
+#battery,
+#clock,
+#cpu,
+#custom-music,
+#custom-notification,
+#memory,
+#network,
+#power-profiles-daemon,
+#pulseaudio,
+#custom-power,
+#tray {
+  background: @bg;
+  border-radius: 3px;
+  padding: 0rem 0.3rem;
+  color: @module_text;
+  margin: 1px;
+}
+
+#backlight {
+  color: @backlight_text;
+}
+
+#battery {
+  color: @battery_text;
+}
+
+#battery.charging {
+  color: @battery_text;
+}
+
+#battery.critical:not(.charging){
+  color: white;
+  border: 1px solid @tooltip_border;
+  background: @power_text;
+}
+
+#battery.warning:not(.charging) {
+  color: white;
+  border: 1px solid @tooltip_border;
+  background: @power_text;
+  text-shadow: 0 0 4px white;
+}
+
+#clock {
+  color: @clock_text;
+  font-weight: bold;
+  border: 1px solid @tooltip_border;
+}
+#clock.calendar-today {
+  color: @tooltip_border;
+  
+}
+
+#custom-notification {
+  color: @notification_text;
+}
+
+#custom-notification.notification {
+  color: @notification_text;
+  padding: 0rem 0.1rem;
+  border: 1px solid @notification_text;
+  text-shadow: 0 0 4px @notification_text;
+}
+
+#custom-media {
+  background-color: @media_bg;
+  padding: 0 8px;
+  color: @media_text;
+  font-weight: bold;
+  text-shadow: 0 0 4px @media_text;
+  margin: 1px 1px;
+
+}
+
+#power-profiles-daemon {
+  color: @power_profiles_text;
+}
+
+#network {
+  color: @network_text;
+}
+
+#cpu {
+  color: @cpu_text;
+}
+
+#memory {
+  color: @memory_text;
+}
+
+#pulseaudio {
+  color: @pulse_text;
+}
+
+#custom-power {
+  background-color: @bg;
+  color: @power_text;
+}
+
+#custom-weather {
+ padding: 0rem;
+}
+
+#custom-toggle {
+    color: @clock;
+}

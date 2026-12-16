@@ -168,3 +168,18 @@ element selected.normal {
     background-color:            var(selected);
     text-color:                  var(background);
 }
+
+/*****----- Glass surface override -----*****/
+@import "~/.config/rofi/glass.rasi"
+
+/*****----- Glass panel layout -----*****/
+window {
+    width:                       832px;
+    border-radius:               10px;
+}
+mainbox {
+    padding:                     16px;
+}
+listview {
+    padding:                     0px;
+}

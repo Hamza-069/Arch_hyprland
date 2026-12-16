@@ -56,6 +56,9 @@ for key in "${!THEMES[@]}"; do
     done
   fi
 
+  # Re-tint Rofi's glass surface with the new palette while keeping its opacity
+  "$HOME/.config/hypr/scripts/rofi-glass.sh" refresh 2>/dev/null || true
+
   # Hyprland
   sed -i "s/active_border = \"rgb([^)]*)\"/active_border = \"rgb($active)\"/" "$HYPR_MODS/Look_n_Feel.lua"
   sed -i "s/inactive_border = \"rgb([^)]*)\"/inactive_border = \"rgb(595959)\"/" "$HYPR_MODS/Look_n_Feel.lua"
