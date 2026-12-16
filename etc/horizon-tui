@@ -1,0 +1,2263 @@
+#!/usr/bin/env python3
+# horizon-tui - a small terminal launcher for Horizon (Minecraft 26.3 in Rust).
+#
+# It replaces the 73 MB GUI launcher for offline play. It can:
+#   * launch an installed, prepared Horizon build
+#   * install the latest nightly build from the public GitHub releases
+#   * prepare Minecraft 26.3 resources with the version's own horizon-prepare
+#   * keep several versions and delete old ones
+#   * remove the original GUI launcher
+#
+# It does not sign in to Microsoft (not needed for offline play), update its
+# own code, or touch the game's saves, resource packs or mods.
+
+from __future__ import annotations
+
+import argparse
+import curses
+import hashlib
+import json
+import os
+import queue
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import textwrap
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections import deque
+from pathlib import Path
+
+APP = "horizon-tui"
+APP_VERSION = "1.0.0"
+REPO = "gerdaroot/Horizon-Offline-Launcher"
+RELEASES_API = f"https://api.github.com/repos/{REPO}/releases"
+MOJANG_MANIFEST = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
+MOJANG_PACKAGES = "https://piston-meta.mojang.com/v1/packages"
+ASSET = "horizon-linux-x86_64.tar.gz"
+SUMS_ASSET = "SHA256SUMS"
+USER_AGENT = f"{APP}/{APP_VERSION}"
+
+DATA_HOME = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+LAUNCHER_HOME = Path(os.environ.get("HORIZON_LAUNCHER_HOME", DATA_HOME / "horizon-launcher"))
+VERSIONS_DIR = LAUNCHER_HOME / "versions"
+SETTINGS_FILE = LAUNCHER_HOME / "settings.json"
+TUI_CONFIG = LAUNCHER_HOME / "tui.json"
+LOG_DIR = LAUNCHER_HOME / "logs"
+GAME_HOME_DEFAULT = Path(os.environ.get("HORIZON_HOME", DATA_HOME / "horizon"))
+SERVER_JARS = LAUNCHER_HOME / "server-jars"
+APPLICATIONS = Path.home() / ".local" / "share" / "applications"
+
+OLD_INSTALL_DIR = DATA_HOME / "horizon-offline-launcher"
+OLD_BIN = OLD_INSTALL_DIR / "horizon-offline-launcher"
+OLD_SYMLINK = Path.home() / ".local" / "bin" / "horizon-offline-launcher"
+OLD_DESKTOP = APPLICATIONS / "horizon-launcher.desktop"
+TUI_DESKTOP = APPLICATIONS / "horizon-tui.desktop"
+
+DEFAULT_263_SHA1 = "e877b6a07acd633fb3bb475002175cec036e7b87"
+DEFAULT_263_SERVER_SHA1 = "33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c"
+FREETYPE_VERSION = "3.4.3"
+FREETYPE_MAVEN = f"https://repo1.maven.org/maven2/org/lwjgl/lwjgl-freetype/{FREETYPE_VERSION}"
+FREETYPE_JARS = (
+    f"lwjgl-freetype-{FREETYPE_VERSION}.jar",
+    f"lwjgl-freetype-{FREETYPE_VERSION}-natives-linux.jar",
+)
+
+NAME_RE = re.compile(r"^[A-Za-z0-9_]{3,16}$")
+HASH_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+class UserError(Exception):
+    pass
+
+
+class Cancelled(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------
+# small helpers
+# --------------------------------------------------------------------------
+
+
+def human_size(n: float) -> str:
+    n = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TiB"
+
+
+def log_line(message: str) -> None:
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with (LOG_DIR / "horizon-tui.log").open("a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + message + "\n")
+    except OSError:
+        pass
+
+
+def read_json(path: Path):
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def clean_text(text: str) -> str:
+    text = str(text).replace("\t", "    ")
+    return "".join(ch if ch.isprintable() else " " for ch in text)
+
+
+def wrap_text(text: str, width: int) -> list[str]:
+    return textwrap.wrap(text, width=max(1, width), replace_whitespace=False) or [""]
+
+
+def natural_key(value: str):
+    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", value)]
+
+
+def sha_file(path: Path, algorithm: str = "sha1") -> str | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    if key in HASH_CACHE:
+        return HASH_CACHE[key]
+    h = hashlib.new(algorithm)
+    try:
+        with path.open("rb") as f:
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+    except OSError:
+        return None
+    value = h.hexdigest()
+    HASH_CACHE[key] = value
+    return value
+
+
+def free_bytes(path: Path) -> int:
+    try:
+        return shutil.disk_usage(path).free
+    except OSError:
+        return shutil.disk_usage(Path.home()).free
+
+
+def game_running() -> bool:
+    try:
+        return subprocess.run(
+            ["pgrep", "-x", "horizon-client"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode == 0
+    except OSError:
+        return False
+
+
+def run_capture(cmd: list[str], cwd: Path | None = None, timeout: float = 60) -> subprocess.CompletedProcess:
+    env = os.environ.copy()
+    env["NO_COLOR"] = "1"
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def http_bytes(url: str, timeout: float = 60) -> bytes:
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/vnd.github+json, */*",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read()
+
+
+def http_text(url: str, timeout: float = 60) -> str:
+    return http_bytes(url, timeout=timeout).decode("utf-8", "replace")
+
+
+def http_json(url: str, timeout: float = 30):
+    return json.loads(http_bytes(url, timeout=timeout).decode("utf-8"))
+
+
+def version_dir(tag: str) -> Path:
+    return VERSIONS_DIR / tag
+
+
+def installed_versions() -> list[str]:
+    if not VERSIONS_DIR.is_dir():
+        return []
+    result = []
+    for entry in VERSIONS_DIR.iterdir():
+        if entry.name.startswith(".") or not entry.is_dir():
+            continue
+        if (entry / "horizon-client").is_file():
+            result.append(entry.name)
+    return sorted(result, key=natural_key)
+
+
+def game_version(tag: str) -> str:
+    lock = read_json(version_dir(tag) / "research-lock.json") or {}
+    try:
+        return str(lock["minecraft"]["version"])
+    except (KeyError, TypeError):
+        return "26.3"
+
+
+def client_sha1(tag: str) -> str:
+    lock = read_json(version_dir(tag) / "research-lock.json") or {}
+    try:
+        return str(lock["minecraft"]["client_sha1"])
+    except (KeyError, TypeError):
+        return DEFAULT_263_SHA1
+
+
+def server_sha1(tag: str) -> str:
+    lock = read_json(version_dir(tag) / "research-lock.json") or {}
+    try:
+        return str(lock["minecraft"]["server_sha1"])
+    except (KeyError, TypeError):
+        return DEFAULT_263_SERVER_SHA1
+
+
+def resources_dir(tag: str) -> Path:
+    root = version_dir(tag) / ".local" / "horizon-client"
+    preferred = root / game_version(tag)
+    if (preferred / "horizon-resources.json").is_file():
+        return preferred
+    if root.is_dir():
+        for entry in sorted(root.iterdir(), key=lambda p: natural_key(p.name)):
+            if entry.is_dir() and (entry / "horizon-resources.json").is_file():
+                return entry
+    return preferred
+
+
+def sounds_present(tag: str) -> bool:
+    return (resources_dir(tag) / "assets" / "minecraft" / "sounds.json").is_file()
+
+
+def is_prepared(tag: str) -> tuple[bool, str]:
+    directory = version_dir(tag)
+    preparer = directory / "horizon-prepare"
+    if not preparer.is_file():
+        # Very old builds may prepare with Python; trust a complete manifest.
+        ok = (resources_dir(tag) / "horizon-resources.json").is_file()
+        return ok, "" if ok else "no horizon-prepare in this build"
+    try:
+        result = run_capture([str(preparer), "--check", "--root", str(directory)], cwd=directory, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
+    if result.returncode == 0:
+        return True, ""
+    detail = (result.stdout + result.stderr).strip()
+    return False, detail or f"check exited {result.returncode}"
+
+
+def get_selected() -> str | None:
+    settings = read_json(SETTINGS_FILE) or {}
+    tag = settings.get("selected")
+    versions = installed_versions()
+    if isinstance(tag, str) and tag in versions:
+        return tag
+    return versions[-1] if versions else None
+
+
+def set_selected(tag: str) -> None:
+    settings = read_json(SETTINGS_FILE) or {}
+    settings["selected"] = tag
+    write_json(SETTINGS_FILE, settings)
+
+
+def read_player_name(game_dir: Path) -> str:
+    for line in read_text(game_dir / "horizon-player.txt").splitlines():
+        if line.startswith("name:"):
+            return line[5:].strip()
+    return ""
+
+
+def write_player_name(game_dir: Path, name: str) -> None:
+    if not game_dir.is_dir() or not name:
+        return
+    path = game_dir / "horizon-player.txt"
+    lines = read_text(path).splitlines()
+    output = []
+    replaced = False
+    for line in lines:
+        if line.startswith("name:") and not replaced:
+            output.append(f"name:{name}")
+            replaced = True
+        else:
+            output.append(line)
+    if not replaced:
+        output.insert(0, f"name:{name}")
+    try:
+        path.write_text("\n".join(output) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+class Config:
+    def __init__(self):
+        data = read_json(TUI_CONFIG) or {}
+        settings = read_json(SETTINGS_FILE) or {}
+
+        self.game_dir = str(data.get("game_dir") or os.environ.get("HORIZON_HOME") or GAME_HOME_DEFAULT)
+        if "name" in data:
+            self.name = str(data.get("name") or "")
+        else:
+            self.name = read_player_name(Path(self.game_dir))
+        self.minecraft_dir = str(
+            data.get("minecraft_dir") or settings.get("minecraft_dir") or Path.home() / ".minecraft"
+        )
+        self.java_home = str(data.get("java_home") or "")
+        try:
+            self.render_distance = max(2, min(128, int(data.get("render_distance", 12))))
+        except (TypeError, ValueError):
+            self.render_distance = 12
+        self.fullscreen = bool(data.get("fullscreen", False))
+        self.world = str(data.get("world") or "")
+        self.server = str(data.get("server") or "")
+
+    def save(self) -> None:
+        write_json(
+            TUI_CONFIG,
+            {
+                "schema": 1,
+                "name": self.name,
+                "game_dir": self.game_dir,
+                "minecraft_dir": self.minecraft_dir,
+                "java_home": self.java_home,
+                "render_distance": self.render_distance,
+                "fullscreen": self.fullscreen,
+                "world": self.world,
+                "server": self.server,
+            },
+        )
+        game = Path(self.game_dir).expanduser()
+        if self.name:
+            try:
+                game.mkdir(parents=True, exist_ok=True)
+                write_player_name(game, self.name)
+            except OSError:
+                pass
+
+
+# --------------------------------------------------------------------------
+# release, downloading and extraction
+# --------------------------------------------------------------------------
+
+
+def derive_tag(release: dict) -> str:
+    name = release.get("name") or ""
+    match = re.search(r"(\d{4}-\d{2}-\d{2})[^\da-f]*([0-9a-f]{7,40})", name, re.IGNORECASE)
+    if match:
+        return f"nightly-{match.group(1)}-{match.group(2)[:7].lower()}"
+    date = (release.get("published_at") or "")[:10] or time.strftime("%Y-%m-%d")
+    commit = release.get("target_commitish") or ""
+    if re.fullmatch(r"[0-9a-f]{7,40}", commit, re.IGNORECASE):
+        return f"nightly-{date}-{commit[:7].lower()}"
+    return f"nightly-{date}"
+
+
+def latest_release() -> dict:
+    try:
+        release = http_json(f"{RELEASES_API}/tags/nightly")
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+        releases = http_json(f"{RELEASES_API}?per_page=20")
+        release = next((r for r in releases if str(r.get("name", "")).startswith("Nightly")), None)
+        if not release:
+            raise UserError("no nightly game build was found on GitHub") from exc
+    assets = {asset.get("name"): asset for asset in release.get("assets", [])}
+    asset = assets.get(ASSET)
+    sums = assets.get(SUMS_ASSET)
+    if not asset or not sums:
+        raise UserError(f"the nightly release has no {ASSET} or {SUMS_ASSET}")
+    tag = derive_tag(release)
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", tag):
+        raise UserError(f"refusing an odd version name: {tag!r}")
+    return {
+        "tag": tag,
+        "name": release.get("name") or tag,
+        "published": release.get("published_at") or "",
+        "asset_url": asset["browser_download_url"],
+        "asset_size": int(asset.get("size") or 0),
+        "sums_url": sums["browser_download_url"],
+    }
+
+
+def asset_sha256(sums_url: str, filename: str) -> str:
+    text = http_text(sums_url)
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[-1].lstrip("*") == filename:
+            value = parts[0].lower()
+            if re.fullmatch(r"[0-9a-f]{64}", value):
+                return value
+    raise UserError(f"no SHA-256 for {filename} in SHA256SUMS")
+
+
+def download_to(
+    url: str,
+    dest: Path,
+    ui: "UI | None",
+    title: str,
+    expected_sha256: str | None = None,
+    expected_sha1: str | None = None,
+) -> tuple[str, str]:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    progress = Progress(ui, title) if ui else None
+    sha256 = hashlib.sha256()
+    sha1 = hashlib.sha1()
+    done = 0
+    started = time.time()
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            total = int(response.headers.get("Content-Length") or 0)
+            with part.open("wb") as output:
+                while True:
+                    chunk = response.read(1 << 16)
+                    if not chunk:
+                        break
+                    output.write(chunk)
+                    sha256.update(chunk)
+                    sha1.update(chunk)
+                    done += len(chunk)
+                    if progress:
+                        speed = done / max(0.001, time.time() - started)
+                        message = f"{human_size(done)}"
+                        if total:
+                            message += f" / {human_size(total)}"
+                        message += f"  ({human_size(speed)}/s)"
+                        progress.update(done / total if total else None, message)
+                        progress.check_cancel()
+        os.replace(part, dest)
+    except BaseException:
+        try:
+            part.unlink()
+        except OSError:
+            pass
+        raise
+
+    digest256 = sha256.hexdigest()
+    digest1 = sha1.hexdigest()
+    if expected_sha256 and digest256 != expected_sha256:
+        try:
+            dest.unlink()
+        except OSError:
+            pass
+        raise UserError(f"SHA-256 mismatch for {dest.name}: got {digest256}")
+    if expected_sha1 and digest1 != expected_sha1:
+        try:
+            dest.unlink()
+        except OSError:
+            pass
+        raise UserError(f"SHA-1 mismatch for {dest.name}: got {digest1}")
+    if progress:
+        progress.update(1.0, f"Downloaded {human_size(done)}", force=True)
+    return digest256, digest1
+
+
+def ensure_freetype(ui: "UI", minecraft: Path) -> None:
+    target = minecraft / "libraries" / "org" / "lwjgl" / "lwjgl-freetype" / FREETYPE_VERSION
+    missing = [name for name in FREETYPE_JARS if not (target / name).is_file()]
+    if not missing:
+        return
+    target.mkdir(parents=True, exist_ok=True)
+    for name in missing:
+        url = f"{FREETYPE_MAVEN}/{name}"
+        expected = http_text(f"{url}.sha1").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{40}", expected):
+            raise UserError(f"Maven returned a bad SHA-1 for {name}")
+        download_to(url, target / name, ui, f"Adding {name}", expected_sha1=expected)
+
+
+def minecraft_version_json(minecraft: Path, version: str) -> dict:
+    local = minecraft / "versions" / version / f"{version}.json"
+    if local.is_file():
+        data = read_json(local)
+        if isinstance(data, dict):
+            return data
+    manifest = http_json(MOJANG_MANIFEST)
+    entry = next((item for item in manifest.get("versions", []) if item.get("id") == version), None)
+    if not entry or not entry.get("url"):
+        raise UserError(f"Mojang's version manifest has no {version}")
+    data = http_json(entry["url"])
+    if not isinstance(data, dict):
+        raise UserError(f"Mojang returned no version JSON for {version}")
+    return data
+
+
+def lock_minecraft(tag: str) -> dict:
+    data = read_json(version_dir(tag) / "research-lock.json")
+    minecraft = data.get("minecraft") if isinstance(data, dict) else None
+    return minecraft if isinstance(minecraft, dict) else {}
+
+
+def version_json_hashes(tag: str) -> list[str]:
+    info = lock_minecraft(tag)
+    raw = [info.get("manifest_sha1"), *(info.get("accepted_manifest_sha1") or [])]
+    values: list[str] = []
+    for value in raw:
+        value = str(value or "").lower()
+        if re.fullmatch(r"[0-9a-f]{40}", value) and value not in values:
+            values.append(value)
+    return values
+
+
+def version_json_paths(tag: str, minecraft: Path) -> list[Path]:
+    version = game_version(tag)
+    return [
+        LAUNCHER_HOME / "linked-minecraft" / "versions" / version / f"{version}.json",
+        minecraft / "versions" / version / f"{version}.json",
+    ]
+
+
+def ensure_version_json(ui: "UI", tag: str, minecraft: Path) -> Path | None:
+    """Find or fetch the 26.3 version JSON whose SHA-1 this build accepts.
+
+    Mojang has republished 26.3 several times. The game jars are identical, but
+    the current version JSON is no longer one horizon-prepare knows, so keep the
+    pinned copy from the release's research-lock.json instead.
+    """
+    accepted = version_json_hashes(tag)
+    if not accepted:
+        return None
+    for path in version_json_paths(tag, minecraft):
+        if sha_file(path) in accepted:
+            return path
+    pinned = str(lock_minecraft(tag).get("manifest_sha1") or "").lower()
+    if pinned not in accepted:
+        raise UserError(f"{tag} pins no known Minecraft version JSON")
+    version = game_version(tag)
+    dest = version_json_paths(tag, minecraft)[0]
+    url = f"{MOJANG_PACKAGES}/{pinned}/{version}.json"
+    download_to(
+        url,
+        dest,
+        ui,
+        f"Downloading Minecraft {version} metadata",
+        expected_sha1=pinned,
+    )
+    return dest
+
+
+def ensure_server_jar(
+    ui: "UI",
+    tag: str,
+    minecraft: Path,
+    version_json: Path | None = None,
+    draw: bool = True,
+) -> Path:
+    version = game_version(tag)
+    expected = server_sha1(tag)
+    dest = SERVER_JARS / f"{version}.jar"
+    if dest.is_file() and sha_file(dest, "sha1") == expected:
+        return dest
+
+    if version_json is not None:
+        data = read_json(version_json)
+        if not isinstance(data, dict):
+            raise UserError(f"could not read {version_json}")
+    else:
+        data = minecraft_version_json(minecraft, version)
+    try:
+        download = data["downloads"]["server"]
+        url = download["url"]
+        declared = str(download.get("sha1") or "").lower()
+    except (KeyError, TypeError) as exc:
+        raise UserError(f"{version} has no server download in its version JSON") from exc
+    if declared and declared != expected:
+        raise UserError(
+            f"{version}'s server jar does not match this Horizon build "
+            f"({declared[:12]}... vs {expected[:12]}...)"
+        )
+
+    SERVER_JARS.mkdir(parents=True, exist_ok=True)
+    download_to(
+        url,
+        dest,
+        ui if draw else None,
+        f"Downloading Minecraft {version} server jar",
+        expected_sha1=expected,
+    )
+    return dest
+
+
+def extract_tarball(ui: "UI", archive: Path, destination: Path) -> Path:
+    with tarfile.open(archive, "r:gz") as tar:
+        members = tar.getmembers()
+        if not members:
+            raise UserError("the downloaded archive is empty")
+        top = members[0].name.split("/")[0]
+        if not top:
+            raise UserError("the downloaded archive has no top-level folder")
+        for member in members:
+            if member.name != top and not member.name.startswith(top + "/"):
+                raise UserError(f"the archive has an unexpected path: {member.name}")
+        progress = Progress(ui, "Extracting Horizon")
+        total = len(members)
+        for index, member in enumerate(members, 1):
+            try:
+                tar.extract(member, path=destination, filter="data")
+            except (tarfile.TarError, OSError) as exc:
+                raise UserError(f"could not extract {member.name}: {exc}") from exc
+            progress.update(index / total, f"{member.name[-70:]}")
+            progress.check_cancel()
+        progress.update(1.0, f"Extracted {total} files", force=True)
+    extracted = destination / top
+    if not (extracted / "horizon-client").is_file():
+        raise UserError("the archive has no horizon-client")
+    return extracted
+
+
+def make_executable(path: Path) -> None:
+    try:
+        mode = path.stat().st_mode
+        path.chmod(mode | 0o755)
+    except OSError:
+        pass
+
+
+# --------------------------------------------------------------------------
+# Java and Minecraft locations
+# --------------------------------------------------------------------------
+
+
+def java_major(java: Path) -> int | None:
+    try:
+        result = subprocess.run(
+            [str(java), "-version"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env={**os.environ, "NO_COLOR": "1"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    match = re.search(r'version "([^"]+)"', result.stderr + result.stdout)
+    if not match:
+        return None
+    value = match.group(1)
+    if value.startswith("1."):
+        parts = value.split(".")
+        return int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+    number = re.match(r"(\d+)", value)
+    return int(number.group(1)) if number else None
+
+
+def find_java25(configured: str = "") -> str | None:
+    candidates: list[str] = []
+
+    def add(value: str | os.PathLike | None):
+        if not value:
+            return
+        text = str(value)
+        if text not in candidates:
+            candidates.append(text)
+
+    add(configured)
+    add(os.environ.get("JAVA_HOME"))
+    for path in (
+        "/usr/lib/jvm/java-25-openjdk",
+        "/usr/lib/jvm/temurin-25-jdk",
+        "/usr/lib/jvm/zulu-25",
+        "/usr/lib/jvm/java-25-openjdk-bin",
+        Path.home() / ".tlauncher" / "mojang_jre" / "java-runtime-epsilon",
+        Path.home() / ".tlauncher" / "mojang_jre" / "java-runtime-epsilon" / "linux" / "java-runtime-epsilon",
+        Path.home() / ".minecraft" / "runtime" / "java-runtime-epsilon",
+    ):
+        add(path)
+    for pattern in (
+        "/usr/lib/jvm/*/bin/java",
+        str(Path.home() / ".tlauncher" / "mojang_jre" / "*" / "bin" / "java"),
+        str(Path.home() / ".tlauncher" / "mojang_jre" / "*" / "linux" / "*" / "bin" / "java"),
+        str(Path.home() / ".minecraft" / "runtime" / "*" / "bin" / "java"),
+        str(Path.home() / ".minecraft" / "runtime" / "*" / "linux" / "*" / "bin" / "java"),
+        str(DATA_HOME / "PrismLauncher" / "java" / "*" / "bin" / "java"),
+        str(Path.home() / ".var" / "app" / "org.prismlauncher.PrismLauncher" / "data" / "PrismLauncher" / "java" / "*" / "bin" / "java"),
+    ):
+        try:
+            candidates.extend(str(path) for path in Path("/").glob(pattern.lstrip("/")) if str(path) not in candidates)
+        except OSError:
+            pass
+    add(shutil.which("java"))
+
+    seen: set[str] = set()
+    for candidate in candidates:
+        path = Path(candidate).expanduser()
+        if str(path) in seen:
+            continue
+        seen.add(str(path))
+        java = path
+        if path.is_dir():
+            java = path / "bin" / "java"
+            if not java.is_file():
+                java = path / "java"
+        if not java.is_file():
+            continue
+        if java_major(java) == 25:
+            return str(java.parent.parent if java.parent.name == "bin" else java.parent)
+    return None
+
+
+def find_mc_jar(minecraft: Path, expected_sha1: str, version: str) -> tuple[Path, Path | None]:
+    if minecraft.is_file():
+        jar = minecraft
+        root = jar.parent.parent.parent if jar.parent.name == version else Path.home() / ".minecraft"
+    else:
+        root = minecraft
+        jar = root / "versions" / version / f"{version}.jar"
+        candidates = [jar]
+        versions = root / "versions"
+        if versions.is_dir():
+            candidates.extend(sorted(versions.glob(f"*/{version}.jar")))
+            candidates.extend(sorted(versions.glob("*/*.jar")))
+        jar = None
+        for candidate in candidates:
+            if candidate.is_file() and sha_file(candidate, "sha1") == expected_sha1:
+                jar = candidate
+                break
+        if jar is None:
+            return root, None
+    if sha_file(jar, "sha1") != expected_sha1:
+        return root, None
+    return root, jar
+
+
+# --------------------------------------------------------------------------
+# progress and subprocess output
+# --------------------------------------------------------------------------
+
+
+class Progress:
+    def __init__(self, ui: "UI", title: str, cancel_hint: bool = True):
+        self.ui = ui
+        self.title = title
+        self.lines: deque[str] = deque(maxlen=4000)
+        self.message = ""
+        self.fraction: float | None = None
+        self.started = time.time()
+        self.cancel_hint = cancel_hint
+        self.last_draw = 0.0
+
+    def log(self, line: str) -> None:
+        self.lines.append(clean_text(line))
+
+    def update(self, fraction: float | None = None, message: str | None = None, force: bool = False) -> None:
+        if fraction is not None:
+            self.fraction = max(0.0, min(1.0, fraction))
+        if message is not None:
+            self.message = clean_text(message)
+        now = time.time()
+        if force or now - self.last_draw >= 0.08:
+            self.last_draw = now
+            self.ui.progress_draw(
+                self.title,
+                self.message,
+                self.fraction,
+                self.lines,
+                self.started,
+                self.cancel_hint,
+            )
+
+    def check_cancel(self) -> None:
+        if not self.cancel_hint:
+            return
+        self.ui.stdscr.nodelay(True)
+        try:
+            key = self.ui.stdscr.getch()
+        finally:
+            self.ui.stdscr.nodelay(False)
+        if key in (27, ord("x"), ord("X")):
+            if self.ui.confirm("Cancel", ["Stop this operation?"]):
+                raise Cancelled()
+
+
+def run_stream(
+    ui: "UI",
+    title: str,
+    cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    json_progress: bool = True,
+) -> tuple[int, list[str], Path]:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    logpath = LOG_DIR / f"{title.lower().replace(' ', '-')}-{stamp}-{os.getpid()}.log"
+    progress = Progress(ui, title)
+    with logpath.open("w", encoding="utf-8", errors="replace") as log:
+        log.write("$ " + shlex.join(cmd) + "\n")
+        log.write(f"cwd: {cwd}\n\n")
+        log.flush()
+        process = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        lines: queue.Queue[str | None] = queue.Queue()
+
+        def reader():
+            try:
+                assert process.stdout is not None
+                for line in process.stdout:
+                    lines.put(line)
+            finally:
+                lines.put(None)
+
+        thread = threading.Thread(target=reader, daemon=True)
+        thread.start()
+        done = False
+        try:
+            while not done:
+                try:
+                    line = lines.get(timeout=0.1)
+                except queue.Empty:
+                    line = ""
+                if line is None:
+                    break
+                if line:
+                    text = line.rstrip("\n")
+                    log.write(text + "\n")
+                    log.flush()
+                    progress.log(text)
+                    if json_progress:
+                        try:
+                            payload = json.loads(text)
+                        except ValueError:
+                            payload = None
+                        if isinstance(payload, dict):
+                            if "fraction" in payload:
+                                try:
+                                    progress.fraction = max(0.0, min(1.0, float(payload["fraction"])))
+                                except (TypeError, ValueError):
+                                    pass
+                            if "message" in payload:
+                                progress.message = clean_text(payload["message"])
+                            if "error" in payload:
+                                progress.message = clean_text(payload["error"])
+                    else:
+                        progress.message = clean_text(text[-160:])
+                progress.update()
+                progress.check_cancel()
+            done = True
+            returncode = process.wait()
+        except Cancelled:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+            log.write("\n[cancelled]\n")
+            raise
+        finally:
+            if not done:
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+            try:
+                thread.join(timeout=2)
+            except RuntimeError:
+                pass
+        progress.update(1.0 if returncode == 0 else progress.fraction, "Finished" if returncode == 0 else f"Exited with {returncode}", force=True)
+    return returncode, list(progress.lines), logpath
+
+
+# --------------------------------------------------------------------------
+# UI
+# --------------------------------------------------------------------------
+
+
+class UI:
+    def __init__(self, stdscr, config: Config):
+        self.stdscr = stdscr
+        self.cfg = config
+        self._prepared: dict[str, tuple[bool, str]] = {}
+        self._java25: str | None | bool = False
+        self._init_colors()
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        self.stdscr.keypad(True)
+        try:
+            curses.set_escdelay(25)
+        except (AttributeError, curses.error):
+            pass
+
+    # ---------- curses helpers ----------
+
+    @property
+    def height(self) -> int:
+        return self.stdscr.getmaxyx()[0]
+
+    @property
+    def width(self) -> int:
+        return self.stdscr.getmaxyx()[1]
+
+    def _init_colors(self) -> None:
+        try:
+            curses.start_color()
+            curses.use_default_colors()
+            curses.init_pair(1, curses.COLOR_CYAN, -1)
+            curses.init_pair(2, curses.COLOR_GREEN, -1)
+            curses.init_pair(3, curses.COLOR_YELLOW, -1)
+            curses.init_pair(4, curses.COLOR_RED, -1)
+            curses.init_pair(5, curses.COLOR_WHITE, -1)
+        except curses.error:
+            pass
+
+    def color(self, number: int) -> int:
+        try:
+            return curses.color_pair(number)
+        except curses.error:
+            return 0
+
+    def safe_addstr(self, y: int, x: int, text, attr: int = 0) -> None:
+        try:
+            height, width = self.stdscr.getmaxyx()
+        except curses.error:
+            return
+        if y < 0 or y >= height or x >= width:
+            return
+        text = clean_text(str(text))
+        if x < 0:
+            text = text[-x:]
+            x = 0
+        text = text[: max(0, width - x)]
+        try:
+            self.stdscr.addstr(y, x, text, attr)
+        except curses.error:
+            pass
+
+    def cls(self) -> None:
+        self.stdscr.erase()
+
+    def header(self, title: str, subtitle: str = "") -> None:
+        width = self.width
+        self.safe_addstr(0, 1, f" {title} ", self.color(1) | curses.A_BOLD | curses.A_REVERSE)
+        if subtitle:
+            self.safe_addstr(0, len(title) + 4, " " + subtitle, self.color(5) | curses.A_DIM)
+        try:
+            self.stdscr.hline(1, 1, curses.ACS_HLINE, max(0, width - 2))
+        except curses.error:
+            pass
+
+    def footer(self, text: str) -> None:
+        if not text:
+            return
+        self.safe_addstr(self.height - 1, 1, " " + text, curses.A_DIM)
+
+    def draw_box(self, y: int, x: int, height: int, width: int, title: str = "") -> None:
+        if height < 3 or width < 4:
+            return
+        self.safe_addstr(y, x, "+" + "-" * (width - 2) + "+", self.color(1))
+        if title:
+            label = f" {title} "
+            self.safe_addstr(y, x + 2, label[: width - 4], self.color(1) | curses.A_BOLD)
+        for row in range(y + 1, y + height - 1):
+            self.safe_addstr(row, x, "|" + " " * (width - 2) + "|", self.color(1))
+        self.safe_addstr(y + height - 1, x, "+" + "-" * (width - 2) + "+", self.color(1))
+
+    def draw_list(self, items: list[tuple[str, str]], selected: int, top: int = 4, status: str | None = None) -> None:
+        height = self.height
+        width = self.width
+        status_rows = 2 if status else 0
+        rows = max(1, height - top - status_rows - 1)
+        if not items:
+            self.safe_addstr(top, 3, "(nothing here)", curses.A_DIM)
+        offset = 0
+        if selected >= rows:
+            offset = selected - rows + 1
+        if selected < offset:
+            offset = selected
+        for index in range(offset, min(len(items), offset + rows)):
+            label, detail = items[index]
+            y = top + index - offset
+            marker = ">" if index == selected else " "
+            attr = curses.A_REVERSE | curses.A_BOLD if index == selected else 0
+            self.safe_addstr(y, 2, f"{marker} {label}", attr)
+            if detail:
+                room = width - 6 - len(label) - len(detail)
+                if room >= 1:
+                    self.safe_addstr(y, width - len(detail) - 2, detail, curses.A_DIM)
+        if status:
+            self.safe_addstr(height - 3, 1, " " + clean_text(status)[: width - 2], curses.A_DIM)
+
+    def menu_screen(
+        self,
+        title: str,
+        subtitle: str,
+        items: list[tuple[str, str]],
+        footer: str,
+        status: str | None = None,
+        start: int = 0,
+        top: int = 4,
+        info_lines: list[str] | None = None,
+    ) -> int:
+        if not items:
+            return -1
+        selected = max(0, min(start, len(items) - 1))
+        if info_lines:
+            info_lines = list(info_lines)[: max(0, self.height - 8)]
+            top = min(max(top, 4 + len(info_lines)), max(4, self.height - 4))
+        while True:
+            self.cls()
+            self.header(title, subtitle)
+            for index, line in enumerate(info_lines or []):
+                self.safe_addstr(3 + index, 2, line, curses.A_DIM)
+            self.draw_list(items, selected, top=top, status=status)
+            self.footer(footer)
+            self.stdscr.refresh()
+            key = self.stdscr.getch()
+            if key in (curses.KEY_UP, ord("k")):
+                selected = (selected - 1) % len(items)
+            elif key in (curses.KEY_DOWN, ord("j")):
+                selected = (selected + 1) % len(items)
+            elif key in (curses.KEY_HOME, ord("g")):
+                selected = 0
+            elif key in (curses.KEY_END, ord("G")):
+                selected = len(items) - 1
+            elif key in (10, 13, curses.KEY_ENTER):
+                return selected
+            elif key in (27, ord("q")):
+                return -1
+
+    def prompt(self, title: str, label: str, initial: str = "", validate=None) -> str | None:
+        text = list(initial)
+        error = ""
+        while True:
+            height, width = self.height, self.width
+            box_width = min(max(46, width - 8), 76)
+            box_height = 9
+            x = max(0, (width - box_width) // 2)
+            y = max(0, (height - box_height) // 2)
+            self.cls()
+            self.header(title, "")
+            self.draw_box(y, x, box_height, box_width, title)
+            self.safe_addstr(y + 1, x + 3, label[: box_width - 6], curses.A_BOLD)
+            field_width = box_width - 8
+            current = "".join(text)
+            visible = current[-field_width:] if len(current) > field_width else current
+            self.safe_addstr(y + 3, x + 3, " " * field_width, curses.A_REVERSE)
+            self.safe_addstr(y + 3, x + 3, visible, curses.A_REVERSE)
+            cursor = min(len(current), field_width - 1)
+            try:
+                self.stdscr.move(y + 3, x + 3 + cursor)
+                curses.curs_set(1)
+            except curses.error:
+                pass
+            hint = "Enter save | Esc cancel | Ctrl-U clear"
+            self.safe_addstr(y + 5, x + 3, hint[: box_width - 6], curses.A_DIM)
+            if error:
+                self.safe_addstr(y + 6, x + 3, error[: box_width - 6], self.color(4))
+            self.footer("")
+            self.stdscr.refresh()
+            key = self.stdscr.getch()
+            if key in (10, 13, curses.KEY_ENTER):
+                value = "".join(text).strip()
+                message = validate(value) if validate else None
+                if message:
+                    error = message
+                    continue
+                try:
+                    curses.curs_set(0)
+                except curses.error:
+                    pass
+                return value
+            if key in (27,):
+                try:
+                    curses.curs_set(0)
+                except curses.error:
+                    pass
+                return None
+            if key in (curses.KEY_BACKSPACE, 127, 8):
+                if text:
+                    text.pop()
+                error = ""
+            elif key == 21:  # Ctrl-U
+                text.clear()
+                error = ""
+            elif 32 <= key <= 126:
+                text.append(chr(key))
+                error = ""
+
+    def confirm(self, title: str, lines: list[str], yes_label: str = "yes") -> bool:
+        height, width = self.height, self.width
+        box_width = min(max(46, width - 8), 76)
+        wrapped: list[str] = []
+        for line in lines:
+            wrapped.extend(wrap_text(line, box_width - 6))
+        box_height = min(height - 2, len(wrapped) + 6)
+        x = max(0, (width - box_width) // 2)
+        y = max(0, (height - box_height) // 2)
+        self.cls()
+        self.header(title, "")
+        self.draw_box(y, x, box_height, box_width, title)
+        for index, line in enumerate(wrapped[: box_height - 5]):
+            self.safe_addstr(y + 2 + index, x + 3, line[: box_width - 6])
+        self.safe_addstr(y + box_height - 2, x + 3, f"y {yes_label} | n / Esc no", curses.A_BOLD)
+        self.footer("")
+        self.stdscr.refresh()
+        while True:
+            key = self.stdscr.getch()
+            if key in (ord("y"), ord("Y")):
+                return True
+            if key in (ord("n"), ord("N"), 27, ord("q")):
+                return False
+
+    def info(self, title: str, lines: list[str], footer: str = "press any key") -> None:
+        height, width = self.height, self.width
+        box_width = min(max(46, width - 8), 86)
+        wrapped: list[str] = []
+        for line in lines:
+            wrapped.extend(wrap_text(line, box_width - 6))
+        if len(wrapped) + 6 > height:
+            self.log_view(title, wrapped)
+            return
+        box_height = max(6, len(wrapped) + 5)
+        x = max(0, (width - box_width) // 2)
+        y = max(0, (height - box_height) // 2)
+        self.cls()
+        self.header(title, "")
+        self.draw_box(y, x, box_height, box_width, title)
+        for index, line in enumerate(wrapped):
+            self.safe_addstr(y + 2 + index, x + 3, line[: box_width - 6])
+        self.safe_addstr(y + box_height - 2, x + 3, footer, curses.A_DIM)
+        self.footer("")
+        self.stdscr.refresh()
+        self.stdscr.getch()
+
+    def log_view(self, title: str, lines: list[str], footer: str = "j/k scroll | PgUp/PgDn | g/G | q back") -> None:
+        rows = max(1, self.height - 5)
+        offset = max(0, len(lines) - rows)
+        while True:
+            self.cls()
+            self.header(title, "")
+            visible = lines[offset : offset + rows]
+            for index, line in enumerate(visible):
+                self.safe_addstr(3 + index, 1, line[: self.width - 2])
+            position = f" {offset + 1}-{min(len(lines), offset + rows)} of {len(lines)} "
+            self.safe_addstr(self.height - 3, 1, position, curses.A_DIM)
+            self.footer(footer)
+            self.stdscr.refresh()
+            key = self.stdscr.getch()
+            if key in (27, ord("q")):
+                return
+            if key in (curses.KEY_UP, ord("k")):
+                offset = max(0, offset - 1)
+            elif key in (curses.KEY_DOWN, ord("j")):
+                offset = min(max(0, len(lines) - rows), offset + 1)
+            elif key == curses.KEY_PPAGE:
+                offset = max(0, offset - rows)
+            elif key == curses.KEY_NPAGE:
+                offset = min(max(0, len(lines) - rows), offset + rows)
+            elif key in (curses.KEY_HOME, ord("g")):
+                offset = 0
+            elif key in (curses.KEY_END, ord("G")):
+                offset = max(0, len(lines) - rows)
+
+    def progress_draw(
+        self,
+        title: str,
+        message: str,
+        fraction: float | None,
+        lines: deque[str],
+        started: float,
+        cancel_hint: bool,
+    ) -> None:
+        height, width = self.height, self.width
+        self.cls()
+        self.header("HORIZON", title)
+        self.safe_addstr(3, 2, clean_text(message)[: width - 4], curses.A_BOLD)
+        if fraction is None:
+            spinner = "|/-\\"[int((time.time() - started) * 4) % 4]
+            self.safe_addstr(5, 2, f"[{spinner}] working...", self.color(1))
+        else:
+            bar_width = max(10, min(50, width - 18))
+            filled = int(bar_width * fraction)
+            bar = "#" * filled + "-" * (bar_width - filled)
+            self.safe_addstr(5, 2, f"[{bar}] {fraction * 100:5.1f}%", self.color(2))
+        elapsed = time.time() - started
+        self.safe_addstr(6, 2, f"elapsed {int(elapsed // 60):02d}:{int(elapsed % 60):02d}", curses.A_DIM)
+        try:
+            self.stdscr.hline(7, 2, curses.ACS_HLINE, max(0, width - 4))
+        except curses.error:
+            pass
+        tail = list(lines)[-(height - 12) :] if height > 12 else []
+        for index, line in enumerate(tail):
+            self.safe_addstr(8 + index, 2, line[: width - 4], curses.A_DIM)
+        self.footer("x cancel | please wait" if cancel_hint else "please wait")
+        self.stdscr.refresh()
+
+    # ---------- status helpers ----------
+
+    def prepared(self, tag: str, refresh: bool = False) -> tuple[bool, str]:
+        if refresh or tag not in self._prepared:
+            self._prepared[tag] = is_prepared(tag)
+        return self._prepared[tag]
+
+    def java25(self, refresh: bool = False) -> str | None:
+        if refresh or self._java25 is False:
+            self._java25 = find_java25(self.cfg.java_home)
+        return self._java25 if isinstance(self._java25, str) else None
+
+    # ---------- screens ----------
+
+    def run(self) -> None:
+        while True:
+            tag = get_selected()
+            versions = installed_versions()
+            if tag:
+                ok, _ = self.prepared(tag)
+                state = "prepared" if ok else "not prepared"
+                if ok and not sounds_present(tag):
+                    state += ", no sound"
+                status = f"Version {tag} ({state})   Name {self.cfg.name or 'game default'}   {human_size(free_bytes(LAUNCHER_HOME))} free"
+            else:
+                status = "No game build installed - open Versions to install the latest nightly"
+            items = [
+                ("Play", "start the selected build"),
+                ("Versions", f"{len(versions)} installed - install, select, delete"),
+                ("Prepare resources", "import Minecraft 26.3 with the build's own preparer"),
+                ("Settings", "offline name, folders, Java"),
+                ("Folders", "open saves, logs and data folders"),
+                ("Remove old launcher", "free the original 73 MB GUI launcher"),
+                ("Quit", ""),
+            ]
+            choice = self.menu_screen(
+                "HORIZON",
+                "Minecraft 26.3 in Rust - offline",
+                items,
+                "j/k move | Enter select | q quit",
+                status=status,
+            )
+            if choice < 0 or choice == 6:
+                return
+            if choice == 0:
+                self.play_page()
+            elif choice == 1:
+                self.versions_page()
+            elif choice == 2:
+                self.prepare_page()
+            elif choice == 3:
+                self.settings_page()
+            elif choice == 4:
+                self.folders_page()
+            elif choice == 5:
+                self.cleanup_page()
+
+    def play_page(self) -> None:
+        while True:
+            tag = get_selected()
+            state = "no build"
+            if tag:
+                ok, _ = self.prepared(tag)
+                state = "prepared" if ok else "not prepared"
+                if ok and not sounds_present(tag):
+                    state += " (no sound)"
+            items = [
+                ("Name", self.cfg.name or "(game default)"),
+                ("World", self.cfg.world or "(default)"),
+                ("Server", self.cfg.server or "(singleplayer)"),
+                ("Render distance", str(self.cfg.render_distance)),
+                ("Fullscreen", "[x]" if self.cfg.fullscreen else "[ ]"),
+                ("Launch", f"{tag or 'no build'} - {state}" if tag else "no build installed"),
+                ("Back", ""),
+            ]
+            choice = self.menu_screen(
+                "Play",
+                "Offline launch options",
+                items,
+                "j/k move | Enter edit / launch | q back",
+                status=f"Name {self.cfg.name or '(game default)'} | version {tag or 'none'}",
+            )
+            if choice < 0 or choice == 6:
+                return
+            if choice == 0:
+                value = self.prompt(
+                    "Player name",
+                    "3-16 letters, digits or _ (empty = game chooses)",
+                    self.cfg.name,
+                    validate=lambda text: None
+                    if not text or NAME_RE.fullmatch(text)
+                    else "Use 3-16 letters, digits or underscore.",
+                )
+                if value is not None:
+                    self.cfg.name = value
+                    self.cfg.save()
+            elif choice == 1:
+                self.world_picker()
+            elif choice == 2:
+                value = self.prompt(
+                    "Server",
+                    "host[:port] - empty for singleplayer",
+                    self.cfg.server,
+                    validate=lambda text: None if not text or " " not in text else "No spaces in a server address.",
+                )
+                if value is not None:
+                    self.cfg.server = value
+                    self.cfg.save()
+            elif choice == 3:
+                value = self.prompt(
+                    "Render distance",
+                    "chunks, 2 to 128",
+                    str(self.cfg.render_distance),
+                    validate=lambda text: None
+                    if text.isdigit() and 2 <= int(text) <= 128
+                    else "Enter a whole number from 2 to 128.",
+                )
+                if value is not None:
+                    self.cfg.render_distance = int(value)
+                    self.cfg.save()
+            elif choice == 4:
+                self.cfg.fullscreen = not self.cfg.fullscreen
+                self.cfg.save()
+            elif choice == 5:
+                self.launch_flow(tag)
+
+    def world_picker(self) -> None:
+        game = Path(self.cfg.game_dir).expanduser()
+        saves = game / "saves"
+        worlds: list[str] = []
+        if saves.is_dir():
+            worlds = sorted(
+                (entry.name for entry in saves.iterdir() if entry.is_dir()),
+                key=lambda name: natural_key(name),
+            )
+        items = [
+            ("(default)", "let the game choose"),
+            ("New World", "default new world"),
+        ]
+        items.extend((name, "world") for name in worlds)
+        start = 0
+        if self.cfg.world == "":
+            start = 0
+        elif self.cfg.world == "New World":
+            start = 1
+        elif self.cfg.world in worlds:
+            start = 2 + worlds.index(self.cfg.world)
+        choice = self.menu_screen(
+            "World",
+            "World to open at start",
+            items,
+            "j/k move | Enter choose | q back",
+            start=start,
+            status=f"saves folder: {saves}",
+        )
+        if choice < 0:
+            return
+        if choice == 0:
+            self.cfg.world = ""
+        else:
+            self.cfg.world = items[choice][0]
+        self.cfg.save()
+
+    def launch_flow(self, tag: str | None) -> None:
+        if not tag:
+            self.info("No build", ["No Horizon game build is installed.", "Open Versions and install the latest nightly."])
+            return
+        if game_running():
+            self.info("Already running", ["Horizon is already running.", "Close the game before starting another copy."])
+            return
+        if self.cfg.name and not NAME_RE.fullmatch(self.cfg.name):
+            self.info("Bad name", ["The offline name must be 3-16 letters, digits or underscore."])
+            return
+        ok, detail = self.prepared(tag)
+        if not ok:
+            if not self.confirm(
+                "Prepare first",
+                [
+                    f"{tag} is not prepared yet.",
+                    "Prepare Minecraft 26.3 resources now?",
+                    "This can take several minutes.",
+                ],
+            ):
+                return
+            if not self.do_prepare(tag, force=False):
+                return
+        self.launch_game(tag)
+
+    def launch_game(self, tag: str) -> None:
+        game = Path(self.cfg.game_dir).expanduser()
+        try:
+            game.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self.info("Game folder", [f"Cannot create {game}: {exc}"])
+            return
+        self.cfg.save()
+        args = launch_argv(tag, self.cfg)
+        env = os.environ.copy()
+        env["HORIZON_HOME"] = str(game)
+        env.pop("HORIZON_ACCOUNT_SESSIONS", None)
+        if "PIPEWIRE_PROPS" not in env:
+            env["PIPEWIRE_PROPS"] = '{ application.name = "Horizon" media.role = "Game" }'
+        if os.environ.get("HORIZON_TUI_DRY_RUN"):
+            self.info("Launch command", [shlex.join(args)])
+            return
+        log_line("launch: " + shlex.join(args))
+        try:
+            curses.def_prog_mode()
+            curses.endwin()
+        except curses.error:
+            pass
+        returncode = 1
+        try:
+            returncode = subprocess.call(args, cwd=str(game), env=env)
+        except OSError as exc:
+            returncode = -1
+            error = str(exc)
+        else:
+            error = ""
+        finally:
+            try:
+                curses.reset_prog_mode()
+            except curses.error:
+                pass
+            self.stdscr.clear()
+            self.stdscr.refresh()
+        if returncode == 0:
+            self.info("Horizon", ["The game exited normally."])
+        else:
+            lines = [f"The game exited with code {returncode}."]
+            if error:
+                lines.append(error)
+            latest = game / "logs" / "latest.log"
+            if latest.is_file():
+                lines.append(f"Log: {latest}")
+            self.info("Horizon exited", lines)
+
+    def versions_page(self) -> None:
+        versions = installed_versions()
+        if not versions:
+            if self.confirm(
+                "No builds",
+                [
+                    "No Horizon game build is installed yet.",
+                    "Install the latest nightly build from GitHub now?",
+                ],
+            ):
+                self.install_flow()
+            return
+
+        current = get_selected()
+        selected = versions.index(current) if current in versions else len(versions) - 1
+        while True:
+            versions = installed_versions()
+            if not versions:
+                return
+            selected = max(0, min(selected, len(versions) - 1))
+            current = get_selected()
+            items = []
+            for tag in versions:
+                ok, _ = self.prepared(tag)
+                marks = []
+                if tag == current:
+                    marks.append("selected")
+                marks.append("prepared" if ok else "not prepared")
+                if ok and not sounds_present(tag):
+                    marks.append("no sound")
+                items.append((("* " if tag == current else "  ") + tag, ", ".join(marks)))
+            self.cls()
+            self.header("Versions", "Installed Horizon builds")
+            self.draw_list(items, selected, top=4, status=f"{len(versions)} installed | {human_size(free_bytes(LAUNCHER_HOME))} free")
+            self.footer("Enter select | i install latest | p prepare | d delete | r refresh | q back")
+            self.stdscr.refresh()
+            key = self.stdscr.getch()
+            if key in (27, ord("q")):
+                return
+            if key in (curses.KEY_UP, ord("k")):
+                selected = (selected - 1) % len(versions)
+            elif key in (curses.KEY_DOWN, ord("j")):
+                selected = (selected + 1) % len(versions)
+            elif key in (ord("r"), ord("R")):
+                self._prepared.clear()
+                self._java25 = False
+            elif key in (ord("i"), ord("I")):
+                before = set(versions)
+                self.install_flow()
+                after = installed_versions()
+                added = [tag for tag in after if tag not in before]
+                if added:
+                    selected = after.index(added[-1])
+                elif get_selected() in after:
+                    selected = after.index(get_selected())
+            elif key in (ord("p"), ord("P")):
+                set_selected(versions[selected])
+                self.prepare_page(versions[selected])
+            elif key in (ord("d"), ord("D")):
+                if self.delete_version(versions[selected]):
+                    selected = min(selected, len(installed_versions()) - 1)
+            elif key in (10, 13, curses.KEY_ENTER):
+                set_selected(versions[selected])
+                self.info("Selected", [f"Now using {versions[selected]}.", "Press Enter on Play to start it."])
+
+    def delete_version(self, tag: str) -> bool:
+        if game_running():
+            self.info("Game running", ["Close Horizon before deleting a version."])
+            return False
+        if not self.confirm(
+            "Delete version",
+            [
+                f"Delete {tag}?",
+                "Its prepared resources (about 0.8-1.5 GiB) go too.",
+                "Saves, options and mods in the game folder are kept.",
+            ],
+        ):
+            return False
+        was_selected = get_selected() == tag
+        target = version_dir(tag)
+        try:
+            shutil.rmtree(target)
+        except OSError as exc:
+            self.info("Delete failed", [str(exc)])
+            return False
+        versions = installed_versions()
+        if was_selected and versions:
+            set_selected(versions[-1])
+        self._prepared.pop(tag, None)
+        self.info("Deleted", [f"Removed {tag}.", f"{human_size(free_bytes(LAUNCHER_HOME))} free now."])
+        return True
+
+    def install_flow(self) -> None:
+        if game_running():
+            self.info("Game running", ["Close Horizon before installing a new version."])
+            return
+        self.cls()
+        self.header("Install", "Checking GitHub for the latest nightly build...")
+        self.stdscr.refresh()
+        try:
+            release = latest_release()
+        except (UserError, OSError, urllib.error.URLError, ValueError) as exc:
+            self.info("Install failed", [f"Could not check GitHub: {exc}"])
+            return
+        log_line(f"release: {release['tag']}")
+        tag = release["tag"]
+        if tag in installed_versions():
+            set_selected(tag)
+            if not self.confirm(
+                "Already installed",
+                [f"{tag} is already installed.", "Select it and prepare/play it now?"],
+            ):
+                self.info("Selected", [f"Now using {tag}."])
+                return
+            self.prepare_page(tag)
+            return
+        free = free_bytes(LAUNCHER_HOME)
+        size = release["asset_size"]
+        if not self.confirm(
+            "Install latest",
+            [
+                f"{release['name']}",
+                f"Version folder: {tag}",
+                f"Download {human_size(size)}; prepared resources add about 1.5 GiB.",
+                f"Free space: {human_size(free)}.",
+            ],
+        ):
+            return
+        log_line(f"install confirmed: {tag}")
+        if free < 4 * 1024**3:
+            if not self.confirm(
+                "Low space",
+                [
+                    f"Only {human_size(free)} is free.",
+                    "Installing and preparing needs about 3-4 GiB.",
+                    "Continue anyway?",
+                ],
+            ):
+                return
+        try:
+            installed = self.do_install(release)
+        except Cancelled:
+            self.info("Cancelled", ["The installation was cancelled and its temporary files were removed."])
+            return
+        except (UserError, OSError, urllib.error.URLError, ValueError) as exc:
+            log_line(f"install failed: {exc}")
+            self.info("Install failed", [str(exc)])
+            return
+        set_selected(installed)
+        self._prepared.pop(installed, None)
+        if self.confirm(
+            "Installed",
+            [
+                f"Installed {installed}.",
+                "Prepare Minecraft 26.3 resources now?",
+                "This can take several minutes.",
+            ],
+        ):
+            self.do_prepare(installed, force=False)
+
+    def do_install(self, release: dict) -> str:
+        tag = release["tag"]
+        log_line(f"do_install: {tag}")
+        VERSIONS_DIR.mkdir(parents=True, exist_ok=True)
+        temp = Path(tempfile.mkdtemp(prefix=".install-", dir=VERSIONS_DIR))
+        try:
+            expected = asset_sha256(release["sums_url"], ASSET)
+            archive = temp / ASSET
+            download_to(
+                release["asset_url"],
+                archive,
+                self,
+                f"Downloading {release['name']}",
+                expected_sha256=expected,
+            )
+            extracted = extract_tarball(self, archive, temp)
+            destination = VERSIONS_DIR / tag
+            if destination.exists():
+                raise UserError(f"{tag} already exists in {VERSIONS_DIR}")
+            os.replace(extracted, destination)
+            for name in ("horizon-client", "horizon-prepare", "horizon-ctl", "horizon-server"):
+                make_executable(destination / name)
+            (destination / ".installed").touch()
+            log_line(f"installed {tag}")
+            return tag
+        finally:
+            shutil.rmtree(temp, ignore_errors=True)
+
+    def prepare_page(self, tag: str | None = None) -> None:
+        if tag is None:
+            tag = get_selected()
+        if not tag:
+            self.info("No build", ["No Horizon game build is installed.", "Install one in Versions first."])
+            return
+        while True:
+            ok, detail = self.prepared(tag, refresh=True)
+            mc = Path(self.cfg.minecraft_dir).expanduser()
+            java = self.java25(refresh=True)
+            root, jar = find_mc_jar(mc, client_sha1(tag), game_version(tag))
+            prep = version_dir(tag) / "horizon-prepare"
+            server = SERVER_JARS / f"{game_version(tag)}.jar"
+            server_ok = server.is_file() and sha_file(server, "sha1") == server_sha1(tag)
+            state = "prepared" if ok else "not prepared"
+            if ok and not sounds_present(tag):
+                state += ", no sound"
+            if detail and not ok:
+                state += f" ({detail.splitlines()[0][:60]})"
+            info_lines = [
+                f"Version:   {tag}",
+                f"Status:    {state}",
+                f"Java 25:   {java or 'NOT FOUND'}",
+                f"Mc folder: {root}",
+                f"Client:    {jar or '26.3 client jar NOT FOUND'}",
+                f"Server:    {'present' if server_ok else 'will be downloaded'}",
+                f"Preparer:  {'present' if prep.is_file() else 'MISSING'}",
+                f"Free:      {human_size(free_bytes(LAUNCHER_HOME))}",
+            ]
+            items = [
+                ("Verify" if ok else "Prepare now", "check or import Minecraft 26.3"),
+                ("Rebuild resources", "force a full prepare"),
+                ("Copy sounds", "already present" if sounds_present(tag) else "about 371 MiB, from your Minecraft assets"),
+                ("Back", ""),
+            ]
+            choice = self.menu_screen(
+                "Prepare resources",
+                "Minecraft 26.3 files come from your own installation",
+                items,
+                "j/k move | Enter choose | q back",
+                info_lines=info_lines,
+            )
+            if choice < 0 or choice == 3:
+                return
+            if choice == 0:
+                if ok:
+                    self.info("Resources", ["Resources are complete and current.", "Use Rebuild to prepare them again."])
+                else:
+                    self.do_prepare(tag, force=False)
+            elif choice == 1:
+                if self.confirm("Rebuild", [f"Rebuild all prepared resources for {tag}?", "This can take several minutes."]):
+                    self.do_prepare(tag, force=True)
+            elif choice == 2:
+                self.do_sounds(tag)
+
+    def do_prepare(self, tag: str, force: bool = False) -> bool:
+        if game_running():
+            self.info("Game running", ["Close Horizon before preparing resources."])
+            return False
+        directory = version_dir(tag)
+        preparer = directory / "horizon-prepare"
+        if not preparer.is_file():
+            self.info("Cannot prepare", [f"{tag} has no horizon-prepare binary."])
+            return False
+        mc = Path(self.cfg.minecraft_dir).expanduser()
+        root, jar = find_mc_jar(mc, client_sha1(tag), game_version(tag))
+        if jar is None:
+            self.info(
+                "Minecraft 26.3 not found",
+                [
+                    f"No official 26.3 client jar with the right SHA-1 in {root}.",
+                    "Start Minecraft 26.3 once in your normal launcher,",
+                    "then set the Minecraft folder in Settings.",
+                ],
+            )
+            return False
+        assets = root / "assets" / "objects"
+        libraries = root / "libraries"
+        if not assets.is_dir() or not libraries.is_dir():
+            self.info(
+                "Minecraft files missing",
+                [
+                    f"Expected {root}/assets and {root}/libraries.",
+                    "Start Minecraft 26.3 once in your normal launcher first.",
+                ],
+            )
+            return False
+        java = self.java25()
+        if not java:
+            self.info(
+                "Java 25 not found",
+                [
+                    "Preparation needs Java 25.",
+                    "Install a Java 25 runtime or set its home in Settings.",
+                    "TLauncher's java-runtime-epsilon is found automatically.",
+                ],
+            )
+            return False
+        if not force:
+            ok, _ = self.prepared(tag, refresh=True)
+            if ok:
+                self.info("Already prepared", [f"{tag} is prepared.", "Use Rebuild resources to redo it."])
+                return True
+        if free_bytes(LAUNCHER_HOME) < 2 * 1024**3:
+            if not self.confirm(
+                "Low space",
+                [f"Only {human_size(free_bytes(LAUNCHER_HOME))} is free.", "Preparation needs about 2 GiB. Continue?"],
+            ):
+                return False
+        try:
+            ensure_freetype(self, root)
+            try:
+                help_text = run_capture([str(preparer), "--help"], cwd=directory, timeout=20).stdout
+            except (OSError, subprocess.TimeoutExpired):
+                help_text = ""
+            with_supported = "--progress json" in help_text
+            version_json_supported = "--version-json" in help_text
+            version_json = ensure_version_json(self, tag, root)
+            server = ensure_server_jar(self, tag, root, version_json)
+            env = os.environ.copy()
+            env["JAVA_HOME"] = java
+            env["PATH"] = str(Path(java) / "bin") + os.pathsep + env.get("PATH", "")
+            env["NO_COLOR"] = "1"
+            cmd = [
+                str(preparer),
+                "--root",
+                str(directory),
+                "--prepare",
+                "--server-jar",
+                str(server),
+                "--minecraft-dir",
+                str(root),
+                "--java-home",
+                java,
+            ]
+            if version_json is not None and version_json_supported:
+                cmd += ["--version-json", str(version_json)]
+            if with_supported:
+                cmd += ["--progress", "json"]
+            returncode, lines, logpath = run_stream(
+                self,
+                f"Preparing {tag}",
+                cmd,
+                directory,
+                env,
+                json_progress=with_supported,
+            )
+            if returncode != 0:
+                self.log_view("Preparation failed", lines + [f"Full log: {logpath}"])
+                return False
+            if not sounds_present(tag):
+                self.do_sounds(tag)
+            ok, detail = is_prepared(tag)
+            self._prepared[tag] = (ok, detail)
+            if not ok:
+                self.log_view("Resources incomplete", lines + [f"Check said: {detail}", f"Full log: {logpath}"])
+                return False
+            self.info(
+                "Prepared",
+                [
+                    f"{tag} is ready.",
+                    "Sounds: " + ("copied" if sounds_present(tag) else "not copied (the game will be silent)"),
+                    f"Log: {logpath}",
+                ],
+            )
+            return True
+        except Cancelled:
+            self.info("Cancelled", ["Preparation was cancelled.", "Its partial work stays; prepare again to finish."])
+            return False
+        except (UserError, OSError, subprocess.TimeoutExpired) as exc:
+            log_line(f"prepare failed: {exc}")
+            self.info("Preparation failed", [str(exc)])
+            return False
+
+    def do_sounds(self, tag: str) -> bool:
+        if sounds_present(tag):
+            self.info("Sounds", ["Sounds are already present."])
+            return True
+        directory = version_dir(tag)
+        preparer = directory / "horizon-prepare"
+        mc = Path(self.cfg.minecraft_dir).expanduser()
+        if not preparer.is_file():
+            self.info("Sounds", ["This build has no horizon-prepare binary."])
+            return False
+        if not (mc / "assets" / "objects").is_dir():
+            self.info("Sounds", [f"No Minecraft assets in {mc}."])
+            return False
+        env = os.environ.copy()
+        env["NO_COLOR"] = "1"
+        try:
+            help_text = run_capture([str(preparer), "--help"], cwd=directory, timeout=20).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            help_text = ""
+        cmd = [str(preparer), "sounds", "--root", str(directory), "--minecraft-dir", str(mc)]
+        if "--version-json" in help_text:
+            try:
+                version_json = ensure_version_json(self, tag, mc)
+            except (UserError, OSError, urllib.error.URLError, subprocess.TimeoutExpired) as exc:
+                log_line(f"sounds version json failed: {exc}")
+                version_json = None
+            if version_json is not None:
+                cmd += ["--version-json", str(version_json)]
+        supported = "--progress json" in help_text
+        if supported:
+            cmd += ["--progress", "json"]
+        try:
+            returncode, lines, logpath = run_stream(
+                self,
+                "Copying sounds",
+                cmd,
+                directory,
+                env,
+                json_progress=supported,
+            )
+        except Cancelled:
+            self.info("Cancelled", ["Sound copying was cancelled."])
+            return False
+        if returncode != 0:
+            self.log_view("Sound copy failed", lines + [f"Full log: {logpath}"])
+            return False
+        if not sounds_present(tag):
+            self.info("Sounds", ["The sound copy finished, but sounds.json is still missing.", f"Log: {logpath}"])
+            return False
+        return True
+
+    def settings_page(self) -> None:
+        while True:
+            java = self.java25()
+            items = [
+                ("Offline name", self.cfg.name or "(game default)"),
+                ("Game folder", self.cfg.game_dir),
+                ("Minecraft folder", self.cfg.minecraft_dir),
+                ("Java 25 home", self.cfg.java_home or f"auto: {java or 'not found'}"),
+                ("Default render distance", str(self.cfg.render_distance)),
+                ("Save and go back", ""),
+                ("Cancel", ""),
+            ]
+            choice = self.menu_screen(
+                "Settings",
+                "Used by the TUI and the offline launcher script",
+                items,
+                "j/k move | Enter edit | q back",
+            )
+            if choice < 0 or choice == 6:
+                return
+            if choice == 0:
+                value = self.prompt(
+                    "Player name",
+                    "3-16 letters, digits or _ (empty = game chooses)",
+                    self.cfg.name,
+                    validate=lambda text: None
+                    if not text or NAME_RE.fullmatch(text)
+                    else "Use 3-16 letters, digits or underscore.",
+                )
+                if value is not None:
+                    self.cfg.name = value
+            elif choice == 1:
+                value = self.prompt("Game folder", "Where saves, options and mods live", self.cfg.game_dir)
+                if value:
+                    self.cfg.game_dir = value
+            elif choice == 2:
+                value = self.prompt("Minecraft folder", "Your normal Minecraft 26.3 installation", self.cfg.minecraft_dir)
+                if value:
+                    self.cfg.minecraft_dir = value
+            elif choice == 3:
+                value = self.prompt(
+                    "Java 25 home",
+                    "Empty = auto-detect; otherwise the folder with bin/java",
+                    self.cfg.java_home,
+                    validate=validate_java_home,
+                )
+                if value is not None:
+                    self.cfg.java_home = value
+                    self._java25 = False
+            elif choice == 4:
+                value = self.prompt(
+                    "Render distance",
+                    "chunks, 2 to 128",
+                    str(self.cfg.render_distance),
+                    validate=lambda text: None
+                    if text.isdigit() and 2 <= int(text) <= 128
+                    else "Enter a whole number from 2 to 128.",
+                )
+                if value:
+                    self.cfg.render_distance = int(value)
+            elif choice == 5:
+                self.cfg.save()
+                self.info("Saved", [f"Settings saved to {TUI_CONFIG}."])
+                return
+
+    def folders_page(self) -> None:
+        game = Path(self.cfg.game_dir).expanduser()
+        tag = get_selected()
+        items = [
+            ("Game folder", str(game)),
+            ("Saves", str(game / "saves")),
+            ("Logs", str(game / "logs")),
+            ("Launcher data", str(LAUNCHER_HOME)),
+            ("Version folder", str(version_dir(tag)) if tag else "(no build)"),
+            ("Back", ""),
+        ]
+        choice = self.menu_screen(
+            "Folders",
+            "Enter opens the folder",
+            items,
+            "j/k move | Enter open | q back",
+        )
+        if choice < 0 or choice == 5:
+            return
+        target = Path(items[choice][1])
+        if not target.exists():
+            self.info("Missing", [f"{target} does not exist yet."])
+            return
+        opener = shutil.which("xdg-open")
+        if not opener:
+            self.info("Folder", [str(target)])
+            return
+        try:
+            curses.def_prog_mode()
+            curses.endwin()
+            subprocess.Popen([opener, str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        finally:
+            try:
+                curses.reset_prog_mode()
+            except curses.error:
+                pass
+            self.stdscr.clear()
+            self.stdscr.refresh()
+
+    def cleanup_page(self) -> None:
+        files = [OLD_BIN, OLD_DESKTOP]
+        sizes = 0
+        for path in files:
+            try:
+                if path.is_file():
+                    sizes += path.stat().st_size
+            except OSError:
+                pass
+        symlink = OLD_SYMLINK.is_symlink()
+        exists = any(path.is_file() for path in files) or symlink
+        if not exists:
+            self.info(
+                "Old launcher",
+                [
+                    "The original GUI launcher is not installed.",
+                    f"Checked {OLD_INSTALL_DIR} and {OLD_DESKTOP}.",
+                ],
+            )
+            return
+        if not self.confirm(
+            "Remove old launcher",
+            [
+                f"Delete the original GUI launcher ({human_size(sizes)})?",
+                "Its binary, symlink and menu entry are removed.",
+                "Game versions, prepared resources, saves, settings and Minecraft stay.",
+                "Our TUI stays available as 'horizon-tui'.",
+            ],
+        ):
+            return
+        errors = []
+        for path in files:
+            try:
+                if path.is_file():
+                    path.unlink()
+            except OSError as exc:
+                errors.append(f"{path}: {exc}")
+        try:
+            if OLD_SYMLINK.is_symlink():
+                OLD_SYMLINK.unlink()
+        except OSError as exc:
+            errors.append(f"{OLD_SYMLINK}: {exc}")
+        try:
+            OLD_INSTALL_DIR.rmdir()
+        except OSError:
+            pass
+        lines = [f"Freed {human_size(sizes)}.", f"Free space now: {human_size(free_bytes(LAUNCHER_HOME))}."]
+        if errors:
+            lines.append("Some files could not be removed:")
+            lines.extend(errors[:5])
+            self.log_view("Cleanup", lines)
+        else:
+            self.info("Removed", lines)
+
+
+def validate_java_home(text: str) -> str | None:
+    if not text:
+        return None
+    path = Path(text).expanduser()
+    java = path / "bin" / "java"
+    if not java.is_file():
+        return f"No bin/java in {path}."
+    if java_major(java) != 25:
+        return "That is not a Java 25 runtime."
+    return None
+
+
+def launch_argv(tag: str, cfg: Config) -> list[str]:
+    directory = version_dir(tag)
+    game = Path(cfg.game_dir).expanduser()
+    resources = resources_dir(tag)
+    args = [
+        str(directory / "horizon-client"),
+        "--resources",
+        str(resources),
+        "--game-dir",
+        str(game),
+    ]
+    if cfg.name:
+        args += ["--name", cfg.name]
+    if cfg.world:
+        args += ["--world", cfg.world]
+    if cfg.server:
+        args += ["--server", cfg.server]
+    if 2 <= cfg.render_distance <= 128:
+        args += ["--render-distance", str(cfg.render_distance)]
+    if cfg.fullscreen:
+        args.append("--fullscreen")
+    return args
+
+
+# --------------------------------------------------------------------------
+# desktop entry and CLI
+# --------------------------------------------------------------------------
+
+
+def setup_desktop_entry() -> None:
+    if TUI_DESKTOP.is_file():
+        return
+    self_path = Path(__file__).resolve()
+    terminal = shutil.which("kitty") or shutil.which("x-terminal-emulator") or shutil.which("xterm")
+    if terminal:
+        if Path(terminal).name == "kitty":
+            exec_line = f'"{terminal}" --class horizon-tui -e "{self_path}"'
+        else:
+            exec_line = f'"{terminal}" -e "{self_path}"'
+        terminal_flag = "false"
+    else:
+        exec_line = f'"{self_path}"'
+        terminal_flag = "true"
+    APPLICATIONS.mkdir(parents=True, exist_ok=True)
+    text = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Horizon TUI\n"
+        "GenericName=Game launcher\n"
+        "Comment=Play Horizon offline with a small terminal launcher\n"
+        f"Exec={exec_line}\n"
+        f"TryExec={self_path}\n"
+        "Icon=horizon\n"
+        f"Terminal={terminal_flag}\n"
+        "Categories=Game;\n"
+        "StartupWMClass=horizon-tui\n"
+    )
+    try:
+        TUI_DESKTOP.write_text(text, encoding="utf-8")
+    except OSError:
+        pass
+
+
+def cli_list() -> int:
+    versions = installed_versions()
+    current = get_selected()
+    if not versions:
+        print("no Horizon versions installed")
+        return 1
+    for tag in versions:
+        ok, detail = is_prepared(tag)
+        state = "prepared" if ok else "not prepared"
+        if ok and not sounds_present(tag):
+            state += " (no sound)"
+        mark = "*" if tag == current else " "
+        print(f"{mark} {tag}  {state}")
+        if not ok and detail:
+            print(f"    {detail.splitlines()[0][:120]}")
+    return 0
+
+
+def cli_diagnose(cfg: Config) -> int:
+    print(f"{APP} {APP_VERSION}")
+    print(f"launcher data: {LAUNCHER_HOME}")
+    print(f"game dir:      {cfg.game_dir}")
+    print(f"minecraft dir: {cfg.minecraft_dir}")
+    print(f"java 25:       {find_java25(cfg.java_home) or 'not found'}")
+    print(f"free:          {human_size(free_bytes(LAUNCHER_HOME))}")
+    versions = installed_versions()
+    print(f"versions:      {', '.join(versions) or 'none'}")
+    print(f"selected:      {get_selected() or 'none'}")
+    try:
+        release = latest_release()
+        print(f"latest:        {release['tag']} ({release['name']})")
+        print(f"installed?     {'yes' if release['tag'] in versions else 'no'}")
+    except (UserError, OSError, urllib.error.URLError, ValueError) as exc:
+        print(f"latest:        error: {exc}")
+    tag = get_selected()
+    if tag:
+        root, jar = find_mc_jar(Path(cfg.minecraft_dir).expanduser(), client_sha1(tag), game_version(tag))
+        print(f"client jar:    {jar or 'not found'}")
+        server = SERVER_JARS / f"{game_version(tag)}.jar"
+        print(f"server jar:    {server if server.is_file() else 'not downloaded'}")
+        print(f"sounds:        {'yes' if sounds_present(tag) else 'no'}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog=APP,
+        description="Small terminal launcher for Horizon (Minecraft 26.3 in Rust), offline.",
+    )
+    parser.add_argument("--version", action="version", version=f"{APP} {APP_VERSION}")
+    parser.add_argument("--list", action="store_true", help="list installed versions and exit")
+    parser.add_argument("--diagnose", action="store_true", help="print paths, latest release and status")
+    parser.add_argument("--print-launch", action="store_true", help="print the launch command and exit")
+    parser.add_argument("--print-prepare", metavar="TAG", help="print the prepare command and exit")
+    parser.add_argument("--smoke", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+
+    cfg = Config()
+    if args.list:
+        return cli_list()
+    if args.diagnose:
+        return cli_diagnose(cfg)
+    if args.print_launch:
+        tag = get_selected()
+        if not tag:
+            print("no Horizon version installed", file=sys.stderr)
+            return 1
+        print(shlex.join(launch_argv(tag, cfg)))
+        return 0
+    if args.print_prepare:
+        tag = args.print_prepare
+        if tag not in installed_versions():
+            print(f"no such version: {tag}", file=sys.stderr)
+            return 1
+        root = Path(cfg.minecraft_dir).expanduser()
+        java = find_java25(cfg.java_home) or "JAVA25_HOME"
+        server = SERVER_JARS / f"{game_version(tag)}.jar"
+        server_text = str(server) if server.is_file() else "SERVER_JAR (not downloaded yet)"
+        print(f"version:   {tag}")
+        print(f"minecraft: {root}")
+        print(f"java:      {java}")
+        print(f"server:    {server_text}")
+        accepted = version_json_hashes(tag)
+        version_json = next(
+            (path for path in version_json_paths(tag, root) if sha_file(path) in accepted),
+            None,
+        )
+        if version_json is not None:
+            print(f"metadata:  {version_json}")
+        cmd = [
+            str(version_dir(tag) / "horizon-prepare"),
+            "--root",
+            str(version_dir(tag)),
+            "--prepare",
+            "--server-jar",
+            server_text,
+            "--minecraft-dir",
+            str(root),
+            "--java-home",
+            java,
+        ]
+        if version_json is not None:
+            cmd += ["--version-json", str(version_json)]
+        cmd += ["--progress", "json"]
+        print("command:   " + shlex.join(cmd))
+        return 0
+
+    if not sys.stdout.isatty():
+        print(f"{APP}: run this in a terminal (or use --list, --diagnose, --print-launch, --print-prepare).", file=sys.stderr)
+        return 2
+
+    setup_desktop_entry()
+    log_line("start")
+
+    def wrapped(stdscr):
+        ui = UI(stdscr, cfg)
+        if args.smoke:
+            ui.cls()
+            ui.header("HORIZON", "Minecraft 26.3 in Rust - offline")
+            ui.safe_addstr(4, 2, "smoke test")
+            ui.footer("this window closes by itself")
+            stdscr.refresh()
+            time.sleep(0.2)
+            return
+        ui.run()
+
+    try:
+        curses.wrapper(wrapped)
+    except KeyboardInterrupt:
+        return 130
+    except Exception:
+        import traceback
+
+        log_line("crash: " + traceback.format_exc())
+        curses.endwin()
+        traceback.print_exc()
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
