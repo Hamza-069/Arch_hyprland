@@ -6,9 +6,9 @@
    Pill/tooltip opacity lives in the @glass_* colors below; change them here
    or via ~/.config/hypr/scripts/theme-menu.sh -> transparency. */
 
-@define-color glass_pill alpha(@bg, 0.30);
-@define-color glass_media alpha(@media_bg, 0.30);
-@define-color glass_tooltip alpha(@bg, 0.57);
+@define-color glass_pill alpha(@bg, 0.01);
+@define-color glass_media alpha(@media_bg, 0.01);
+@define-color glass_tooltip alpha(@bg, 0.28);
 
 * {
   font-family: JetbrainsMono Nerd Font Propo;

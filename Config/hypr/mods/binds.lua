@@ -95,7 +95,7 @@ hl.bind(mainMod .. " + SHIFT + S", hl.dsp.window.move({ workspace = "special:mag
 ---- THEME / WALLPAPER / RELOAD ----
 hl.bind(mainMod .. " + T", hl.dsp.exec_cmd("~/.config/hypr/scripts/theme-selector.sh"))
 hl.bind(mainMod .. " + SHIFT + T", hl.dsp.exec_cmd("~/.config/hypr/scripts/wallpaper-selector.sh"))
-hl.bind(mainMod .. " + Y", hl.dsp.exec_cmd("~/.config/hypr/scripts/theme-menu.sh"))
+hl.bind(mainMod .. " + I", hl.dsp.exec_cmd("~/.config/hypr/scripts/theme-menu.sh"))
 hl.bind(mainMod .. " + SHIFT + R", hl.dsp.exec_cmd("~/.config/hypr/scripts/reload.sh | hyprctl reload"))
 
 ---- SCREENSHOT / OCR / COLOR PICKER ----

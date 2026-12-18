@@ -7,7 +7,7 @@ HYPR_WIN="$HOME/.config/hypr/mods/Windows_n_Workspaces.lua"
 ROFI_GLASS_SH="$HOME/.config/hypr/scripts/rofi-glass.sh"
 
 choose_property() {
-  printf "border-radius\ntransparency\nblur\n" | rofi -dmenu -p "What do you want to change?" -theme-str 'window { width: 350px; }' -lines 3
+  printf " border-radius\n transparency\n blur\n" | rofi -dmenu -p " What do you want to change?" -theme-str 'window { width: 350px; }' -lines 3
 }
 
 choose_target() {
@@ -16,55 +16,55 @@ choose_target() {
 
 choose_value() {
   local presets=(
-    "0px (square)"
-    "5px (default)"
-    "10px (rounded)"
-    "Custom..."
+    "■ 0px (square)"
+    "★ 5px (default)"
+    "● 10px (rounded)"
+    " Custom..."
   )
-  printf "%s\n" "${presets[@]}" | rofi -dmenu -p "Select border-radius:" -theme-str 'window { width: 350px; }' -lines 4 -select "5px (default)"
+  printf "%s\n" "${presets[@]}" | rofi -dmenu -p " Select border-radius:" -theme-str 'window { width: 350px; }' -lines 4 -select "★ 5px (default)"
 }
 
 choose_transparency() {
   local presets=(
-    "100% (solid)"
-    "45% (tinted glass)"
-    "30% (frosted)"
-    "18% (glass, default)"
-    "10% (ultra clear)"
-    "Custom..."
+    "● 100% (solid)"
+    " 45% (tinted glass)"
+    " 30% (frosted)"
+    "○ 18% (glass, default)"
+    "◇ 10% (ultra clear)"
+    " Custom..."
   )
-  printf "%s\n" "${presets[@]}" | rofi -dmenu -p "Pill opacity (lower = clearer):" -theme-str 'window { width: 400px; }' -lines 6 -select "18% (glass, default)"
+  printf "%s\n" "${presets[@]}" | rofi -dmenu -p " Pill opacity (lower = clearer):" -theme-str 'window { width: 400px; }' -lines 6 -select "○ 18% (glass, default)"
 }
 
 choose_rofi_transparency() {
   local presets=(
-    "100% (solid)"
-    "45% (tinted glass)"
-    "30% (frosted, default)"
-    "18% (glass)"
-    "10% (ultra clear)"
-    "Custom..."
+    "● 100% (solid)"
+    " 45% (tinted glass)"
+    " 30% (frosted, default)"
+    "○ 18% (glass)"
+    "◇ 10% (ultra clear)"
+    " Custom..."
   )
   local current p
-  local select="30% (frosted, default)" found=""
+  local select=" 30% (frosted, default)" found=""
   current="$("$ROFI_GLASS_SH" get 2>/dev/null || echo 30)"
   for p in "${presets[@]}"; do
-    if [[ "$p" == "${current}%"* ]]; then
+    if [[ "$p" == *"${current}%"* ]]; then
       select="$p"
       found=1
     fi
   done
   [ -n "$found" ] || select="Custom..."
-  printf "%s\n" "${presets[@]}" | rofi -dmenu -p "Rofi opacity (lower = clearer):" -theme-str 'window { width: 400px; }' -lines 6 -select "$select"
+  printf "%s\n" "${presets[@]}" | rofi -dmenu -p " Rofi opacity (lower = clearer):" -theme-str 'window { width: 400px; }' -lines 6 -select "$select"
 }
 
 choose_layer_blur() {
   local rule="$1" label="$2"
-  local current="Enabled (frosted glass)"
+  local current=" Enabled (frosted glass)"
   if [ -f "$HYPR_WIN" ] && sed -n "/name = \"$rule\"/,/^})/p" "$HYPR_WIN" | grep -q 'blur = false'; then
-    current="Disabled (sharp transparency)"
+    current=" Disabled (sharp transparency)"
   fi
-  printf "Enabled (frosted glass)\nDisabled (sharp transparency)\n" | rofi -dmenu -p "$label:" -theme-str 'window { width: 350px; }' -lines 2 -select "$current"
+  printf " Enabled (frosted glass)\n Disabled (sharp transparency)\n" | rofi -dmenu -p "$label:" -theme-str 'window { width: 350px; }' -lines 2 -select "$current"
 }
 
 input_custom() {
@@ -174,7 +174,7 @@ case "$property" in
     value=$(input_custom)
     ;;
   *)
-    value=$(echo "$choice" | grep -oE '^[0-9]+')
+    value=$(echo "$choice" | grep -oE '[0-9]+')
     ;;
   esac
   [ -z "$value" ] && exit 1
@@ -193,7 +193,7 @@ case "$property" in
       pct=$(input_custom_percent)
       ;;
     *)
-      pct=$(echo "$choice" | grep -oE '^[0-9]+')
+      pct=$(echo "$choice" | grep -oE '[0-9]+')
       ;;
     esac
     [ -z "$pct" ] && exit 1
@@ -208,7 +208,7 @@ case "$property" in
       pct=$(input_custom_percent "Rofi opacity % (0-100):" "Lower = more transparent (30 = frosted default)")
       ;;
     *)
-      pct=$(echo "$choice" | grep -oE '^[0-9]+')
+      pct=$(echo "$choice" | grep -oE '[0-9]+')
       ;;
     esac
     [ -z "$pct" ] && exit 1
@@ -218,49 +218,25 @@ case "$property" in
   esac
   ;;
 *blur*)
-  target=$(choose_target)
-  [ -z "$target" ] && exit 0
-  case "$target" in
-  waybar*)
-    choice=$(choose_layer_blur "waybar-blur" "Waybar blur")
-    [ -z "$choice" ] && exit 0
-    case "$choice" in
-    Enabled*)
-      state=true
-      label="enabled"
-      ;;
-    Disabled*)
-      state=false
-      label="disabled"
-      ;;
-    *)
-      exit 0
-      ;;
-    esac
-    apply_layer_blur "waybar-blur" "$state"
-    restart_waybar
-    notify "Waybar blur" "Blur ${label}"
+  # Blur only applies to waybar — rofi blur is handled by its layer rule.
+  choice=$(choose_layer_blur "waybar-blur" "Waybar blur")
+  [ -z "$choice" ] && exit 0
+  case "$choice" in
+  Enabled*)
+    state=true
+    label="enabled"
     ;;
-  rofi*)
-    choice=$(choose_layer_blur "rofi-blur" "Rofi blur")
-    [ -z "$choice" ] && exit 0
-    case "$choice" in
-    Enabled*)
-      state=true
-      label="enabled"
-      ;;
-    Disabled*)
-      state=false
-      label="disabled"
-      ;;
-    *)
-      exit 0
-      ;;
-    esac
-    apply_layer_blur "rofi-blur" "$state"
-    notify "Rofi blur" "Blur ${label}"
+  Disabled*)
+    state=false
+    label="disabled"
+    ;;
+  *)
+    exit 0
     ;;
   esac
+  apply_layer_blur "waybar-blur" "$state"
+  restart_waybar
+  notify "Waybar blur" "Blur ${label}"
   ;;
 *)
   rofi -e "Not supported yet: $property"
