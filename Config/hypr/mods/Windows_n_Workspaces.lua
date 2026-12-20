@@ -121,23 +121,6 @@ hl.window_rule({
 	float = true,
 })
 
-hl.window_rule({
-	name = "kando",
-	match = {
-		class = "menu.kando.Kando",
-		title = "Kando Menu",
-	},
-	no_blur = true,
-	opaque = true,
-	move = { 0, 0 },
-	rounding = 0,
-	size = { "100%", "100%" },
-	border_size = 0,
-	no_anim = true,
-	float = true,
-	pin = true,
-})
-
 hl.layer_rule({
 	match = { namespace = "swaync-control-center" },
 	blur = true,
@@ -167,4 +150,11 @@ hl.layer_rule({
 	match = { namespace = "^rofi$" },
 	blur = true,
 	ignore_alpha = 0.0,
+})
+
+-- Keep VLC popup menus/tooltips fully opaque (inactive_opacity would make them see-through over video)
+hl.window_rule({
+	name = "vlc-popup-opaque",
+	match = { class = "^vlc$", title = "^vlc$" },
+	opacity = "1.0 override",
 })
