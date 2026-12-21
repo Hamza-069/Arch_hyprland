@@ -3,14 +3,14 @@
 set -euo pipefail
 
 REPO="$HOME/Downloads/arch_hyprland"
-CONFIG="$REPO/Config"
+CONFIG="$REPO/config"
 
 if [ ! -d "$REPO/.git" ]; then
   echo "Error: $REPO is not a git repository."
   exit 1
 fi
 
-rm -rf ~/Downloads/arch_hyprland/Config/*
+rm -rf ~/Downloads/arch_hyprland/config/*
 
 cp -a \
   "$HOME/.config/clipvault" \
