@@ -42,6 +42,7 @@ hl.bind(
 
 ---- WINDOW MANAGEMENT ----
 hl.bind(mainMod .. " + w", hl.dsp.window.close())
+hl.bind(mainMod .. " + A", hl.dsp.exec_cmd("~/.config/hypr/scripts/hypr-winrule.sh"))
 -- Floating / pinned windows
 hl.bind(mainMod .. " + F", function()
 	hl.dispatch(hl.dsp.window.float({ action = "toggle" }))
