@@ -153,16 +153,18 @@ hl.bind("XF86AudioPlay", hl.dsp.exec_cmd("playerctl play-pause"), { locked = tru
 hl.bind("XF86AudioPrev", hl.dsp.exec_cmd("playerctl previous"), { locked = true })
 
 ---- SCREEN BRIGHTNESS ----
-hl.bind("XF86MonBrightnessUp", hl.dsp.exec_cmd("brightnessctl set 5%+"), { locked = true, repeating = true })
-hl.bind("XF86MonBrightnessDown", hl.dsp.exec_cmd("brightnessctl set 5%-"), { locked = true, repeating = true })
 hl.bind(
-	mainMod .. " + XF86MonBrightnessUp",
-	hl.dsp.exec_cmd("brightnessctl set 1%+"),
-	{ locked = true, repeating = true }
+	"XF86MonBrightnessUp",
+	hl.dsp.exec_cmd(
+		"bash -c 'cur=$(brightnessctl get); max=$(brightnessctl max); if (( cur * 100 < max * 5 )); then brightnessctl set 1%+; else brightnessctl set 5%+; fi'"
+	),
+	{ repeating = true }
 )
+
 hl.bind(
-	mainMod .. " + XF86MonBrightnessDown",
-	hl.dsp.exec_cmd("brightnessctl set 1%-"),
-	{ locked = true, repeating = true }
+	"XF86MonBrightnessDown",
+	hl.dsp.exec_cmd(
+		"bash -c 'cur=$(brightnessctl get); max=$(brightnessctl max); if (( cur * 100 > max * 5 )); then brightnessctl set 5%-; else brightnessctl set 1%-; fi'"
+	),
+	{ repeating = true }
 )
-hl.bind("CTRL + Space", hl.dsp.global("menu.kando.Kando:example-menu"))

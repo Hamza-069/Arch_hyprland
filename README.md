@@ -78,7 +78,7 @@ The full list is long and specific to my workflow — treat it as inspiration, n
 ./setup.sh          # pick configs from the checklist and deploy
 ```
 
-`setup.sh` opens an interactive checklist of every directory in `Config/`. Selected configs are copied into `~/.config/`, any existing config is backed up to `~/.config-backup/<timestamp>/`, and Hyprland is reloaded when the `hypr` config is selected and `hyprctl` is available. A log is written to `/tmp/arch_hyprland_setup.log`.
+`setup.sh` opens an interactive checklist of every directory in `config/`. Selected configs are copied into `~/.config/`, any existing config is backed up to `~/.config-backup/<timestamp>/`, and Hyprland is reloaded when the `hypr` config is selected and `hyprctl` is available. A log is written to `/tmp/arch_hyprland_setup.log`.
 
 Checklist controls:
 
@@ -110,21 +110,21 @@ cp -r ~/.config/waybar ~/.config/waybar.backup
 Then copy the configs you want:
 
 ```bash
-cp -r Config/hypr ~/.config/
-cp -r Config/waybar ~/.config/
-cp -r Config/kitty ~/.config/
+cp -r config/hypr ~/.config/
+cp -r config/waybar ~/.config/
+cp -r config/kitty ~/.config/
 ```
 
 Or, if you know the entire configuration is compatible with your system:
 
 ```bash
-cp -r Config/* ~/.config/
+cp -r config/* ~/.config/
 ```
 
 The included configs are:
 
 ```text
-Config/
+config/
 ├── clipvault/
 ├── fastfetch/
 ├── fish/
@@ -142,7 +142,7 @@ Config/
 To restart Waybar, Hyprpaper, and Hypridle after copying:
 
 ```bash
-./Config/hypr/scripts/reload.sh
+./config/hypr/scripts/reload.sh
 ```
 
 > **⚠️ Do not blindly copy everything.** Some configurations depend on packages, hardware, or paths specific to my system.
@@ -151,7 +151,7 @@ To restart Waybar, Hyprpaper, and Hypridle after copying:
 
 ## 🐚 Shell Setup
 
-The shell configs live in `Config/zsh/` and `Config/fish/` and are deployed by `setup.sh`. Both shells are optional — pick one.
+The shell configs live in `config/zsh/` and `config/fish/` and are deployed by `setup.sh`. Both shells are optional — pick one.
 
 > `install_zsh.sh` is another personal helper: it hardcodes `~/Downloads/arch_hyprland`, expects `~/.config/zsh` to already exist, and runs `chsh`. Do not run it blindly — the manual steps below are safer.
 
@@ -174,7 +174,7 @@ sudo pacman -S fish
 chsh -s /usr/bin/fish
 ```
 
-The Fish configuration is in `Config/fish/` and is deployed by `setup.sh`.
+The Fish configuration is in `config/fish/` and is deployed by `setup.sh`.
 
 > Both shells run `chsh` and change your login shell. Log out and back in (or reboot) afterwards.
 
@@ -211,7 +211,7 @@ Also in the repository root, `ai_api.sh` stores AI provider API keys in `~/.conf
 ./ai_api.sh --switch groq    # change the active provider
 ```
 
-> The Waybar weather module uses a hardcoded location in `Config/waybar/weather.sh`. Change it to your own city.
+> The Waybar weather module uses a hardcoded location in `config/waybar/weather.sh`. Change it to your own city.
 
 ---
 
@@ -264,7 +264,7 @@ My customized Hyprlock:
 > ⚠️ Check the script before using it:
 >
 > ```bash
-> ./Config/hypr/scripts/theme-selector.sh
+> ./config/hypr/scripts/theme-selector.sh
 > ```
 
 ---
@@ -305,7 +305,7 @@ Here are some of the main keyboard shortcuts in my Hyprland setup:
 | `SUPER + J` | Toggle split (dwindle layout) |
 | `SUPER + SHIFT + J` | Rotate split (dwindle layout) |
 
-> **Note:** Shortcuts may change as the configuration evolves. Check [`Config/hypr/mods/binds.lua`](https://github.com/Hamza-069/Arch_hyprland/blob/main/Config/hypr/mods/binds.lua) for the latest keybindings.
+> **Note:** Shortcuts may change as the configuration evolves. Check [`config/hypr/mods/binds.lua`](https://github.com/Hamza-069/Arch_hyprland/blob/main/config/hypr/mods/binds.lua) for the latest keybindings.
 
 ---
 
@@ -314,7 +314,7 @@ Here are some of the main keyboard shortcuts in my Hyprland setup:
 Feel free to take inspiration from anything in this repository. You don't need to use the entire setup — copy individual configurations and adapt them to your own workflow.
 
 ```text
-Config/
+config/
 ├── clipvault/
 ├── fastfetch/
 ├── fish/

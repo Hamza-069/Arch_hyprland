@@ -25,6 +25,7 @@ cp -a \
   "$HOME/.config/yazi" \
   "$HOME/.config/zsh/" \
   "$HOME/.config/mpv" \
+  "$HOME/.config/dolphinrc" \
   "$CONFIG"
 
 cd "$REPO"

@@ -120,7 +120,7 @@ parse_args() {
 
 config_status() {
   local name="$1"
-  local src="$SCRIPT_DIR/Config/$name"
+  local src="$SCRIPT_DIR/config/$name"
   local target="$HOME/.config/$name"
 
   if [[ ! -d "$src" ]]; then
@@ -212,7 +212,7 @@ draw_menu() {
   printf '\e[H'
   printf '\e[K\n'
   printf '\e[K  %s\n' "${BOLD}${CYAN}Arch Hyprland · Config Deployer${RESET}"
-  printf '\e[K  %s\n' "${DIM}Source: $SCRIPT_DIR/Config${RESET}"
+  printf '\e[K  %s\n' "${DIM}Source: $SCRIPT_DIR/config${RESET}"
   printf '\e[K  %s\n' "${DIM}Backup: $BACKUP_DIR${RESET}"
   printf '\e[K\n'
 
@@ -377,7 +377,7 @@ deploy_configs() {
   info "Deploying ${#SELECTED_CONFIGS[@]} config(s): ${SELECTED_CONFIGS[*]}"
 
   for name in "${SELECTED_CONFIGS[@]}"; do
-    src="$SCRIPT_DIR/Config/$name"
+    src="$SCRIPT_DIR/config/$name"
     target="$HOME/.config/$name"
 
     if [[ ! -d "$src" ]]; then
