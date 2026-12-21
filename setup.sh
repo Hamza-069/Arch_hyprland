@@ -9,23 +9,12 @@ LIST_ONLY=false
 BACKUPS_MADE=0
 BACKUP_DIR="$HOME/.config-backup/$(date +%Y%m%d-%H%M%S)"
 
-CONFIG_DIRS=(
-  clipvault
-  fastfetch
-  fish
-  hypr
-  kitty
-  mpv
-  nvim
-  rofi
-  swaync
-  waybar
-  yazi
-  zsh
-)
+# Populated by discover_configs() from every entry in config/
+CONFIG_DIRS=()
 
 declare -A CONFIG_DESC=(
   [clipvault]="Clipboard history"
+  [dolphinrc]="Dolphin file manager"
   [fastfetch]="System information"
   [fish]="Fish shell"
   [hypr]="Hyprland compositor"
@@ -38,6 +27,24 @@ declare -A CONFIG_DESC=(
   [yazi]="Terminal file manager"
   [zsh]="Zsh shell"
 )
+
+discover_configs() {
+  local entry name
+
+  CONFIG_DIRS=()
+  shopt -s nullglob
+  for entry in "$SCRIPT_DIR"/config/*; do
+    name="$(basename "$entry")"
+    [[ "$name" == .* ]] && continue
+    CONFIG_DIRS+=("$name")
+  done
+  shopt -u nullglob
+
+  if ((${#CONFIG_DIRS[@]} == 0)); then
+    error "No configs found in $SCRIPT_DIR/config"
+    exit 1
+  fi
+}
 
 declare -A CHOSEN=()
 SELECTED_CONFIGS=()
@@ -123,9 +130,9 @@ config_status() {
   local src="$SCRIPT_DIR/config/$name"
   local target="$HOME/.config/$name"
 
-  if [[ ! -d "$src" ]]; then
+  if [[ ! -e "$src" ]]; then
     printf '%s' "${RED}missing source${RESET}"
-  elif [[ -e "$target" ]]; then
+  elif [[ -e "$target" || -L "$target" ]]; then
     printf '%s' "${YELLOW}backup + overwrite${RESET}"
   else
     printf '%s' "${GREEN}new${RESET}"
@@ -137,7 +144,7 @@ list_configs() {
 
   printf '%-12s %-26s %s\n' "CONFIG" "DESCRIPTION" "STATUS"
   for name in "${CONFIG_DIRS[@]}"; do
-    printf '%-12s %-26s %s\n' "$name" "${CONFIG_DESC[$name]}" "$(config_status "$name")"
+    printf '%-12s %-26s %s\n' "$name" "${CONFIG_DESC[$name]:-Custom config}" "$(config_status "$name")"
   done
 }
 
@@ -218,7 +225,7 @@ draw_menu() {
 
   for i in "${!CONFIG_DIRS[@]}"; do
     name="${CONFIG_DIRS[$i]}"
-    desc="${CONFIG_DESC[$name]}"
+    desc="${CONFIG_DESC[$name]:-Custom config}"
     status="$(config_status "$name")"
 
     if ((i == cursor)); then
@@ -366,7 +373,7 @@ backup_config() {
   info "Backing up $target -> $backup_target"
 
   mkdir -p "$BACKUP_DIR"
-  cp -r "$target" "$backup_target"
+  cp -a "$target" "$backup_target"
   BACKUPS_MADE=$((BACKUPS_MADE + 1))
 }
 
@@ -376,23 +383,34 @@ deploy_configs() {
 
   info "Deploying ${#SELECTED_CONFIGS[@]} config(s): ${SELECTED_CONFIGS[*]}"
 
+  mkdir -p "$HOME/.config"
+
   for name in "${SELECTED_CONFIGS[@]}"; do
     src="$SCRIPT_DIR/config/$name"
     target="$HOME/.config/$name"
 
-    if [[ ! -d "$src" ]]; then
+    if [[ ! -e "$src" ]]; then
       warn "Source not found: $src (skipping)"
       missing=$((missing + 1))
       continue
     fi
 
-    if [[ -e "$target" ]]; then
+    if [[ -e "$target" || -L "$target" ]]; then
       backup_config "$target"
+      if [[ (-d "$src" && ! -d "$target") || (! -d "$src" && -d "$target") ]]; then
+        warn "Type mismatch at $target; replacing backed-up entry"
+        rm -rf "$target"
+      fi
     fi
 
-    info "Copying $name -> $target"
-    mkdir -p "$target"
-    cp -r "$src"/. "$target"
+    if [[ -d "$src" ]]; then
+      info "Copying $name/ -> $target/"
+      mkdir -p "$target"
+      cp -a "$src"/. "$target"/
+    else
+      info "Copying $name -> $target"
+      cp -a "$src" "$target"
+    fi
     deployed=$((deployed + 1))
   done
 
@@ -427,6 +445,7 @@ selected_includes() {
 
 main() {
   parse_args "$@"
+  discover_configs
 
   echo "=== Arch Hyprland Setup - $(date) ===" | tee "$LOG_FILE"
 
