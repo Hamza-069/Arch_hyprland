@@ -10,11 +10,13 @@
 # Code captures are detected automatically: indentation and blank lines are
 # rebuilt, and ligatures/typographic punctuation are converted back to ASCII.
 #
-# Usage: ocr_paddle.sh [--keep] [--lang LANG] [-h]
+# Usage: ocr_paddle.sh [--keep] [--lang LANG] [--setup] [-h]
 #   --keep        keep capture.png, text.txt, meta, processed.png when a retry
 #                 pass won, passes.json with every attempt, and any error log
 #                 in /tmp/text_<timestamp>
 #   --lang LANG   recognition language, e.g. en, sv, ch, japan (default: en)
+#   --setup       run the one-time setup (create the Python venv and install
+#                 RapidOCR) and exit
 #
 # Environment:
 #   OCR_PYTHON    Python interpreter with rapidocr installed
@@ -24,19 +26,24 @@
 #   KEEP_CAPTURES true to always keep captures
 #
 # Setup (once):
-#   uv venv --python 3.12 ~/.local/share/ocr-venv
-#   uv pip install --python ~/.local/share/ocr-venv/bin/python rapidocr onnxruntime
+#   Runs automatically on first launch (or with --setup). It creates
+#   ~/.local/share/ocr-venv and installs rapidocr + onnxruntime using uv when
+#   available, otherwise with python3 -m venv + pip:
+#     uv venv --python 3.12 ~/.local/share/ocr-venv
+#     uv pip install --python ~/.local/share/ocr-venv/bin/python rapidocr onnxruntime
 
 set -euo pipefail
 umask 077
 
 readonly APP="Text Extractor"
-readonly DEFAULT_PY="$HOME/.local/share/ocr-venv/bin/python"
+readonly VENV_DIR="$HOME/.local/share/ocr-venv"
+readonly DEFAULT_PY="$VENV_DIR/bin/python"
 
 WORKDIR="" PYTHON="" RESULT_TEXT=""
 KEEP="${KEEP_CAPTURES:-false}"
 LANG_OCR="${OCR_LANG:-en}"
 OCR_TIMEOUT="${OCR_TIMEOUT:-120}"
+DO_SETUP=false
 
 # ── Small helpers ───────────────────────────────────────────────────────────
 has() { command -v "$1" >/dev/null 2>&1; }
@@ -79,6 +86,7 @@ parse_args() {
       LANG_OCR="$2"
       shift
       ;;
+    --setup) DO_SETUP=true ;;
     -h | --help)
       usage
       exit 0
@@ -106,12 +114,49 @@ find_python() {
   local cand
   for cand in "${OCR_PYTHON:-}" "$DEFAULT_PY" python3; do
     [[ -n "$cand" ]] || continue
-    if has "$cand" && "$cand" -c 'import rapidocr' >/dev/null 2>&1; then
+    if has "$cand" &&
+      "$cand" -c 'import rapidocr, onnxruntime, cv2, numpy, PIL' >/dev/null 2>&1; then
       PYTHON="$cand"
       return 0
     fi
   done
   return 1
+}
+
+setup_python() {
+  local log err py="" cand
+  log=$(mktemp)
+  notify "Setting up OCR (one-time)" "Installing RapidOCR into $VENV_DIR…"
+  mkdir -p "$(dirname "$VENV_DIR")"
+
+  if has uv; then
+    if ! uv venv --python 3.12 "$VENV_DIR" >"$log" 2>&1 ||
+      ! uv pip install --python "$DEFAULT_PY" rapidocr onnxruntime >>"$log" 2>&1; then
+      err=$(tail -n 1 "$log" 2>/dev/null || true)
+      notify "OCR setup failed" "${err:-see $log}"$'\n'"Log: $log"
+      exit 1
+    fi
+  else
+    for cand in python3.12 python3.13 python3; do
+      if has "$cand" && "$cand" -c 'import venv, ensurepip' >/dev/null 2>&1; then
+        py="$cand"
+        break
+      fi
+    done
+    if [[ -z "$py" ]]; then
+      rm -f "$log"
+      notify "OCR setup failed" "Need uv or python3 with venv/ensurepip"
+      exit 1
+    fi
+    if ! "$py" -m venv "$VENV_DIR" >"$log" 2>&1 ||
+      ! "$DEFAULT_PY" -m pip install --disable-pip-version-check --quiet \
+        rapidocr onnxruntime >>"$log" 2>&1; then
+      err=$(tail -n 1 "$log" 2>/dev/null || true)
+      notify "OCR setup failed" "${err:-see $log}"$'\n'"Log: $log"
+      exit 1
+    fi
+  fi
+  rm -f "$log"
 }
 
 # ── Capture ─────────────────────────────────────────────────────────────────
@@ -634,11 +679,19 @@ PY
 # ── Main ────────────────────────────────────────────────────────────────────
 main() {
   parse_args "$@"
+  if [[ "$DO_SETUP" == "true" ]]; then
+    setup_python
+    notify "OCR setup complete" "Installed into $VENV_DIR"
+    exit 0
+  fi
   check_deps
-  find_python || {
-    notify "PaddleOCR is not installed" "Expected: $DEFAULT_PY"$'\n'"See the header of $0 for setup."
-    exit 1
-  }
+  if ! find_python; then
+    setup_python
+    find_python || {
+      notify "OCR setup failed" "RapidOCR is still not importable from $VENV_DIR"
+      exit 1
+    }
+  fi
 
   WORKDIR=$(mktemp -d)
   trap cleanup EXIT

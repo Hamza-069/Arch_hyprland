@@ -5,7 +5,7 @@ local fileManager = "kitty -e yazi"
 local menu = "~/.config/rofi/launchers/type-1/launcher.sh"
 local editor = "kitty -e nvim"
 local browser = "firefox"
-local music = "LD_PRELOAD=/usr/local/lib/spotify-adblock.so spotify-launcher"
+local music = "LD_PRELOAD=/usr/1ib/spotify-adblock.so spotify —uri=%U"
 local colorpicker = "kcolorchooser --color $(hyprpicker -u 60 -c) | wl-copy "
 local calc = "rofi -show calc -modi calc -no-show-match -no-sort -no-history -lines 0"
 

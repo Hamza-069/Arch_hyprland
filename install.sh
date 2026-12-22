@@ -14,7 +14,7 @@ OFFICIAL_PACKAGES=(
   ttf-fira-code ttf-sourcecodepro-nerd adw-gtk-theme ffmpeg 7zip jq poppler
   fd ripgrep fzf zoxide resvg imagemagick breeze breeze-icons qt6ct
   brightnessctl easyeffects git base-devel hyprpaper hyprlock hypridle
-  hyprpolkitagent python-pip polkit-kde-agent spotify-launcher python
+  hyprpolkitagent python-pip polkit-kde-agent python
   pyright lua-language-server ncdu impala gvfs gvfs-mtp gvfs-gphoto2
   gvfs-smb hyprshot hyprpicker neovim lsp-plugins lazygit luarocks lua51
   plasma-workspace kde-cli-tools btop eza imv tesseract tesseract-data-eng
@@ -25,7 +25,7 @@ OFFICIAL_PACKAGES=(
 
 AUR_PACKAGES=(
   ttf-jetbrains-mono-nerd clipvault tree-sitter-cli qrc waybar-git localsend-bin
-  rofi-calc peaclock
+  rofi-calc peaclock spotify spotify-adblock
 )
 
 STEPS=(
