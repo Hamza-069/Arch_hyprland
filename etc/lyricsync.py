@@ -798,14 +798,17 @@ def _detect_ai_provider(key: str, url: str, explicit: str = "") -> str:
                              f"Use one of: {', '.join(sorted(known))}")
         return prov
     if url:
-        low = url.lower()
-        if "generativelanguage.googleapis.com" in low:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        def _is_host(domain: str) -> bool:
+            return host == domain or host.endswith("." + domain)
+
+        if _is_host("generativelanguage.googleapis.com"):
             return "gemini"
-        if "api.anthropic.com" in low:
+        if _is_host("api.anthropic.com"):
             return "anthropic"
-        if "api.groq.com" in low:
+        if _is_host("api.groq.com"):
             return "groq"
-        if "openrouter.ai" in low:
+        if _is_host("openrouter.ai"):
             return "openrouter"
         return "openai"
     if key.startswith(("AQ.", "AIza")):
