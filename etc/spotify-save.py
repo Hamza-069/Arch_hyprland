@@ -23,16 +23,20 @@ import base64
 import csv
 import hashlib
 import html as html_lib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import mimetypes
 import os
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
 import threading
 import time
 import unicodedata
+import zipfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -75,6 +79,9 @@ Options:
                        Keep duplicate recordings across releases in artist
                        archives (default: collapse them to one copy)
       --no-retries     Skip retry passes after the initial download pass
+      --server         Start a web page for submitting Spotify links from another device
+      --host HOST      Server bind address (default: 0.0.0.0 with --server)
+      --port PORT      Server port (default: 8765)
   -v, --verbose        Stream full spotdl download output to the terminal
       --version        Print version and exit
   -h, --help           Show this help and exit
@@ -93,6 +100,7 @@ Notes:
     use --keep-duplicates to keep every release track.
   - Requires ffmpeg and ffprobe on PATH (provided by the system).
   - First run sets up a private venv in ~/.local/share/spotify-save/venv.
+    Installing `uv` (e.g. `sudo pacman -S uv`) makes dependency setup much faster.
 """
 
 PACKAGES = [
@@ -115,14 +123,68 @@ def _early_exit():
         raise SystemExit(0)
 
 
+def _find_uv():
+    """Return the path to `uv` if available (much faster package installer)."""
+    found = shutil.which("uv")
+    if found:
+        return found
+    for cand in (
+        Path.home() / ".local/bin/uv",
+        Path.home() / ".cargo/bin/uv",
+        Path("/usr/bin/uv"),
+        Path("/usr/local/bin/uv"),
+    ):
+        if cand.exists():
+            return str(cand)
+    return None
+
+
+def _install_deps(py: Path):
+    """Install PACKAGES for the venv Python `py`. Returns the installer exit code."""
+    uv = _find_uv()
+    if uv:
+        return subprocess.call(
+            [uv, "pip", "install", "--python", str(py), "-q", *PACKAGES]
+        )
+    devnull = subprocess.DEVNULL
+    if subprocess.call(
+        [str(py), "-m", "pip", "--version"], stdout=devnull, stderr=devnull
+    ) == 0:
+        pip_cmd = [str(py), "-m", "pip"]
+    elif (
+        subprocess.call(
+            [sys.executable, "-m", "pip", "--version"], stdout=devnull, stderr=devnull
+        )
+        == 0
+        and subprocess.call(
+            [sys.executable, "-m", "pip", "--python", str(py), "--version"],
+            stdout=devnull,
+            stderr=devnull,
+        )
+        == 0
+    ):
+        pip_cmd = [sys.executable, "-m", "pip", "--python", str(py)]
+    else:
+        # Last resort: bootstrap pip inside the venv (~7s but always works).
+        rc = subprocess.call([str(py), "-m", "ensurepip", "--default-pip"])
+        if rc != 0:
+            return rc or 1
+        pip_cmd = [str(py), "-m", "pip"]
+    # --no-compile skips bytecode precompilation (compiled lazily on import),
+    # which cuts install time roughly in half.
+    return subprocess.call(
+        [*pip_cmd, "install", "--disable-pip-version-check", "-q", "--no-compile", *PACKAGES]
+    )
+
+
 def _bootstrap():
     required = ["requests", "rapidfuzz", "mutagen", "ytmusicapi", "spotdl", "yt_dlp"]
 
     def have_all():
+        import importlib.util
+
         try:
-            for name in required:
-                __import__(name)
-            return True
+            return all(importlib.util.find_spec(name) for name in required)
         except Exception:
             return False
 
@@ -137,7 +199,7 @@ def _bootstrap():
     if Path(sys.prefix).resolve() == venv_dir.resolve():
         raise SystemExit(
             "spotify-save: Python dependencies are missing from the runtime venv.\n"
-            f"Reinstall them with: {py} -m pip install " + " ".join(PACKAGES)
+            f"Reinstall them by deleting {venv_dir} and running spotify-save again."
         )
     check_code = (
         "import importlib.util, sys; "
@@ -150,15 +212,24 @@ def _bootstrap():
             stderr=subprocess.DEVNULL,
         ) != 0:
             print("[setup] Reinstalling dependencies ...", file=sys.stderr, flush=True)
-            rc = subprocess.call(
-                [str(py), "-m", "pip", "install", "--disable-pip-version-check", "-q", *PACKAGES]
-            )
+            rc = _install_deps(py)
             if rc != 0:
                 raise SystemExit("[setup] pip install failed; check network access and try again.")
         os.execv(str(py), [str(py), str(Path(__file__).resolve()), *sys.argv[1:]])
     print(f"[setup] Creating virtual environment in {venv_dir} ...", file=sys.stderr, flush=True)
     try:
-        subprocess.check_call([sys.executable, "-m", "venv", str(venv_dir)])
+        uv = _find_uv()
+        if uv:
+            subprocess.check_call(
+                [uv, "venv", "--python", sys.executable, str(venv_dir)],
+                stdout=subprocess.DEVNULL,
+            )
+        else:
+            # --without-pip skips ensurepip (~8s); pip comes from the system
+            # Python when available (or is bootstrapped lazily by _install_deps).
+            subprocess.check_call(
+                [sys.executable, "-m", "venv", "--without-pip", str(venv_dir)]
+            )
     except Exception as e:
         raise SystemExit(f"[setup] Could not create venv: {e}")
     print(
@@ -166,17 +237,7 @@ def _bootstrap():
         file=sys.stderr,
         flush=True,
     )
-    rc = subprocess.call(
-        [
-            str(py),
-            "-m",
-            "pip",
-            "install",
-            "--disable-pip-version-check",
-            "-q",
-            *PACKAGES,
-        ]
-    )
+    rc = _install_deps(py)
     if rc != 0:
         raise SystemExit("[setup] pip install failed; check network access and try again.")
     os.execv(str(py), [str(py), str(Path(__file__).resolve()), *sys.argv[1:]])
@@ -210,6 +271,10 @@ DATA_DIR = Path(
 ).expanduser()
 CACHE = DATA_DIR / "cache"
 SKIP_ITUNES = False
+
+# Server-mode in-flight saves: job_id -> {"status","dest","file","error"}
+SAVE_JOBS = {}
+SAVE_JOBS_LOCK = threading.Lock()
 
 BANNED_EXTRA_TOKENS = {
     "remix", "rmx", "cover", "karaoke", "instrumental", "live", "sped", "slowed",
@@ -4409,7 +4474,7 @@ def build_arg_parser():
     )
     ap.add_argument(
         "urls",
-        nargs="+",
+        nargs="*",
         metavar="URL",
         help="Spotify playlist, album, artist or track URL/URI",
     )
@@ -4477,6 +4542,12 @@ def build_arg_parser():
         action="store_true",
         help="Stream full spotdl download output",
     )
+    ap.add_argument(
+        "--server", action="store_true",
+        help="Start a LAN web page to save Spotify links submitted from another device",
+    )
+    ap.add_argument("--host", default=None, help="Server bind address (default: 0.0.0.0 with --server)")
+    ap.add_argument("--port", type=int, default=8765, help="Server port (default: 8765)")
     ap.add_argument("--version", action="version", version=f"spotify-save {VERSION}")
     return ap
 
@@ -4485,6 +4556,10 @@ def main():
     global SKIP_ITUNES
     ap = build_arg_parser()
     args = ap.parse_args()
+    if not args.server and not args.urls:
+        ap.error("provide a Spotify URL or use --server")
+    if args.port < 1 or args.port > 65535:
+        ap.error("--port must be between 1 and 65535")
     if args.threads < 1:
         ap.error("--threads must be >= 1")
     for tool in ("ffmpeg", "ffprobe"):
@@ -4494,8 +4569,240 @@ def main():
     SKIP_ITUNES = bool(
         args.skip_itunes or os.environ.get("SPOTIFY_SAVE_SKIP_ITUNES") == "1"
     )
-    dest_root = Path(args.dest).expanduser().resolve()
+    # Server submissions are intended to be quick one-off saves from another
+    # device: keep them under /tmp and skip the interactive size prompt.
+    if args.server:
+        dest_root = Path("/tmp")
+        args.yes = True
+    else:
+        dest_root = Path(args.dest).expanduser().resolve()
     dest_root.mkdir(parents=True, exist_ok=True)
+
+    if args.server:
+        host = args.host or "0.0.0.0"
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                from urllib.parse import urlparse
+                path = urlparse(self.path).path
+                if path == "/favicon.ico":
+                    self.send_response(204)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                m = re.match(r"^/status/([A-Za-z0-9_-]+)$", path)
+                if m:
+                    job_id = m.group(1)
+                    with SAVE_JOBS_LOCK:
+                        job = dict(SAVE_JOBS.get(job_id) or {})
+                    if not job:
+                        body = b'{"status":"unknown"}'
+                        self.send_response(404)
+                    else:
+                        body = json.dumps(job).encode()
+                        self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                m = re.match(r"^/file/([A-Za-z0-9_-]+)$", path)
+                if m:
+                    job_id = m.group(1)
+                    with SAVE_JOBS_LOCK:
+                        job = dict(SAVE_JOBS.get(job_id) or {})
+                    if job.get("status") != "done" or not job.get("dest"):
+                        body = b"<p>File not ready yet.</p><p><a href='/'>Back</a></p>"
+                        self.send_response(409)
+                        self.send_header("Content-Type", "text/html; charset=utf-8")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    try:
+                        dest = Path(job["dest"]).resolve()
+                        tmp_root = Path("/tmp").resolve()
+                        if not str(dest).startswith(str(tmp_root) + os.sep):
+                            raise ValueError("unsafe path")
+                    except Exception:
+                        body = b"<p>Invalid file path.</p><p><a href='/'>Back</a></p>"
+                        self.send_response(403)
+                        self.send_header("Content-Type", "text/html; charset=utf-8")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    kind = job.get("kind") or "track"
+                    audio_name = job.get("file")
+                    if kind == "track" and audio_name:
+                        audio = (dest / audio_name).resolve()
+                        if not str(audio).startswith(str(dest) + os.sep) or not audio.exists():
+                            body = b"<p>File no longer on disk.</p><p><a href='/'>Back</a></p>"
+                            self.send_response(404)
+                            self.send_header("Content-Type", "text/html; charset=utf-8")
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+                            return
+                        file_path = audio
+                        filename = audio.name
+                        ctype = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+                    else:
+                        if not dest.is_dir():
+                            body = b"<p>Saved folder no longer on disk.</p><p><a href='/'>Back</a></p>"
+                            self.send_response(404)
+                            self.send_header("Content-Type", "text/html; charset=utf-8")
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+                            return
+                        workdir = DATA_DIR / "work" / kind / str(job.get("sid") or "")
+                        workdir.mkdir(parents=True, exist_ok=True)
+                        zip_path = workdir / "download.zip"
+                        tmp_zip = workdir / "download.zip.tmp"
+                        with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_STORED) as zf:
+                            for p in sorted(dest.rglob("*")):
+                                if p.is_file():
+                                    zf.write(p, arcname=str(p.relative_to(dest)))
+                        tmp_zip.replace(zip_path)
+                        file_path = zip_path
+                        filename = dest.name + ".zip"
+                        ctype = "application/zip"
+                    from urllib.parse import quote
+                    ascii_name = filename.encode("ascii", "ignore").decode().replace('"', "_") or "download"
+                    disp = (
+                        'attachment; filename="' + ascii_name + '"; filename*=UTF-8\'\''
+                        + quote(filename)
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Disposition", disp)
+                    self.send_header("Content-Length", str(file_path.stat().st_size))
+                    self.end_headers()
+                    with file_path.open("rb") as fh:
+                        while True:
+                            chunk = fh.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                    return
+                page = """<!doctype html><meta name='viewport' content='width=device-width,initial-scale=1'>
+<title>Spotify Save</title><style>body{font:17px system-ui;max-width:560px;margin:12vh auto;padding:24px;color:#17221b}input,button{box-sizing:border-box;width:100%;padding:14px;margin:8px 0;font:inherit;border-radius:10px}input{border:1px solid #aaa}button{background:#1db954;color:#fff;border:0;font-weight:700}</style>
+<h1>Save a Spotify link</h1><p>Paste a Spotify track, playlist or album link. It will be saved on the server computer and offered for download.</p>
+<form method='post'><input name='url' type='url' placeholder='https://open.spotify.com/track/… or /playlist/…' required><button>Save</button></form>"""
+                body = page.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                from urllib.parse import parse_qs
+                length = min(int(self.headers.get("Content-Length", "0")), 8192)
+                url = parse_qs(self.rfile.read(length).decode("utf-8", "replace")).get("url", [""])[0].strip()
+                try:
+                    parse_spotify_ref(url)
+                except Exception as exc:
+                    body = ("<p>" + html_lib.escape(str(exc)) + "</p><p><a href='/'>Back</a></p>").encode()
+                    self.send_response(400)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                job_id = hashlib.sha256((url + str(time.time())).encode()).hexdigest()[:24]
+                with SAVE_JOBS_LOCK:
+                    SAVE_JOBS[job_id] = {"status": "queued"}
+
+                def save(job_id=job_id, url=url):
+                    try:
+                        print(f"[server] Saving {url}", flush=True)
+                        process_url(url, dest_root, args)
+                        kind, sid = parse_spotify_ref(url)
+                        workdir = DATA_DIR / "work" / kind / sid
+                        name = None
+                        try:
+                            name = json.loads((workdir / "archive_meta.json").read_text(encoding="utf-8")).get("name")
+                        except Exception:
+                            pass
+                        dest = None
+                        if name:
+                            dest = choose_dest(dest_root, name, kind, sid)
+                        audio = None
+                        if dest and kind == "track":
+                            for fmt in ("opus", "flac"):
+                                files = sorted(dest.glob(f"*.{fmt}"))
+                                if files:
+                                    audio = files[0]
+                                    break
+                        with SAVE_JOBS_LOCK:
+                            SAVE_JOBS[job_id] = {
+                                "status": "done",
+                                "kind": kind,
+                                "sid": sid,
+                                "dest": str(dest) if dest else None,
+                                "file": audio.name if audio else None,
+                            }
+                    except Exception as exc:
+                        print(f"[server] ERROR: {exc}", file=sys.stderr, flush=True)
+                        with SAVE_JOBS_LOCK:
+                            SAVE_JOBS[job_id] = {"status": "error", "error": str(exc)}
+                threading.Thread(target=save, daemon=True).start()
+                esc = html_lib.escape
+                page = (
+                    "<!doctype html><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                    "<title>Spotify Save</title><style>body{font:17px system-ui;max-width:560px;margin:12vh auto;padding:24px;color:#17221b}"
+                    "input,button{box-sizing:border-box;width:100%;padding:14px;margin:8px 0;font:inherit;border-radius:10px}"
+                    "input{border:1px solid #aaa}button{background:#1db954;color:#fff;border:0;font-weight:700}"
+                    "a.btn{background:#1db954;color:#fff;padding:10px 16px;border-radius:8px;text-decoration:none;display:inline-block;margin-top:8px}</style>"
+                    "<h1>Save a Spotify link</h1><p>Paste a Spotify track, playlist or album link. It will be saved on the server computer and offered for download.</p>"
+                    "<form method='post'><input name='url' type='url' placeholder='https://open.spotify.com/track/… or /playlist/…' required><button>Save</button></form>"
+                    "<div id='r'></div>"
+                    "<script>const id='" + esc(job_id) + "';"
+                    "async function poll(){try{const r=await fetch('/status/'+id);const j=await r.json();"
+                    "const box=document.getElementById('r');"
+                    "if(j.status==='done'){const label=j.kind==='track'?'Download file':'Download ZIP';"
+                    "box.innerHTML='<p style=color:#1a7a1a>Saved on the server computer.</p>'"
+                    "+'<p><a href=/file/'+id+' class=btn>'+label+'</a></p><p><a href=/>Save another</a></p>';"
+                    "}else if(j.status==='error'){box.innerHTML='<p style=color:#b00>Save failed: '+String(j.error||'')+'</p><p><a href=/>Save another</a></p>';"
+                    "}else{box.innerHTML='<p>Saving… please wait.</p>';setTimeout(poll,1500);}}catch(e){setTimeout(poll,1500);}}poll();</script>"
+                ).encode()
+                self.send_response(202)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(page)))
+                self.end_headers()
+                self.wfile.write(page)
+
+            def log_message(self, fmt, *values):
+                print("[server] " + fmt % values, flush=True)
+
+        server = ThreadingHTTPServer((host, args.port), Handler)
+        print(f"Spotify Save server listening on http://{host}:{args.port}", flush=True)
+        print("Server saves go to /tmp; download confirmation is disabled.", flush=True)
+        if host in ("0.0.0.0", ""):
+            # A UDP connect only selects a local route; it sends no packet.
+            lan_ip = None
+            try:
+                probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                probe.connect(("192.0.2.1", 80))
+                lan_ip = probe.getsockname()[0]
+                probe.close()
+            except OSError:
+                pass
+            if lan_ip:
+                print(f"On iOS, open http://{lan_ip}:{args.port} in Safari (same Wi-Fi/LAN).", flush=True)
+            else:
+                print(f"On iOS, open http://<computer-LAN-IP>:{args.port} in Safari (same Wi-Fi/LAN).", flush=True)
+        else:
+            print(f"On iOS, open http://{host}:{args.port} in Safari (same Wi-Fi/LAN).", flush=True)
+        print("Keep this process running; press Ctrl-C to stop it.", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print("\\nServer stopped.", flush=True)
+        finally:
+            server.server_close()
+        return
 
     ok_all = True
     for url in args.urls:

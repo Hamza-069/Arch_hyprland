@@ -19,7 +19,6 @@ import json
 import os
 import re
 import shutil
-import sqlite3
 import subprocess
 import sys
 import textwrap
@@ -51,6 +50,7 @@ class SyncedLyrics:
     ai_used: bool = False  # at least one line came from the AI pass
     ai_model: str = ""
     ai_cached: bool = False
+    cached: bool = False  # base lyrics came from the on-disk lyrics cache
 
     @property
     def last_line_ms(self) -> int:
@@ -940,43 +940,35 @@ def _ai_cache_key(lyrics: SyncedLyrics, originals: list[str]) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
-def _ai_cache_db_path() -> str:
-    return os.path.expanduser("~/.cache/lyricsync/ai.sqlite3")
+def _ai_cache_path(lyrics: SyncedLyrics) -> str:
+    name = f"{lyrics.artist} - {lyrics.title}" if lyrics.artist else lyrics.title
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip(" .")
+    name = re.sub(r"\s+", " ", name)[:160] or "untitled"
+    return os.path.join(os.path.expanduser("~/.cache/lyricsync/ai"),
+                        name + ".lrc")
 
 
 def _ai_cache_load(
     lyrics: SyncedLyrics, originals: list[str],
 ) -> tuple[list[str], str] | None:
     """Load one complete lyric's AI transliteration from the local cache."""
-    path = _ai_cache_db_path()
+    path = _ai_cache_path(lyrics)
     key = _ai_cache_key(lyrics, originals)
     try:
-        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-        with sqlite3.connect(path, timeout=10) as db:
-            db.execute("CREATE TABLE IF NOT EXISTS lyric_cache "
-                       "(cache_key TEXT PRIMARY KEY, lines TEXT NOT NULL, "
-                       "model TEXT NOT NULL)")
-            row = db.execute(
-                "SELECT lines, model FROM lyric_cache WHERE cache_key = ?",
-                (key,),
-            ).fetchone()
-        try:
-            os.chmod(path, 0o600)
-            os.chmod(os.path.dirname(path), 0o700)
-        except OSError:
-            pass
-    except (OSError, sqlite3.Error):
+        with open(path, encoding="utf-8") as f:
+            raw = f.read()
+    except OSError:
         return None
-    if not row:
+    tags = dict(re.findall(r"^\[(cachekey|model):(.*)\]$", raw,
+                           flags=re.MULTILINE))
+    if tags.get("cachekey") != key:
         return None
-    try:
-        lines = json.loads(row[0])
-    except json.JSONDecodeError:
-        return None
+    parsed = parse_lrc(raw)
+    lines = [line.text for line in parsed.lines]
     if (not isinstance(lines, list) or len(lines) != len(originals)
             or not all(isinstance(line, str) for line in lines)):
         return None
-    return lines, row[1]
+    return lines, tags.get("model", "")
 
 
 def _ai_cache_store(
@@ -985,26 +977,23 @@ def _ai_cache_store(
     """Store a complete AI-transliterated lyric, best-effort."""
     if len(originals) != len(output):
         return
-    path = _ai_cache_db_path()
+    path = _ai_cache_path(lyrics)
     key = _ai_cache_key(lyrics, originals)
     try:
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-        with sqlite3.connect(path, timeout=10) as db:
-            db.execute("CREATE TABLE IF NOT EXISTS lyric_cache "
-                       "(cache_key TEXT PRIMARY KEY, lines TEXT NOT NULL, "
-                       "model TEXT NOT NULL)")
-            db.execute(
-                "INSERT INTO lyric_cache(cache_key, lines, model) "
-                "VALUES (?, ?, ?) ON CONFLICT(cache_key) DO UPDATE SET "
-                "lines=excluded.lines, model=excluded.model",
-                (key, json.dumps(output, ensure_ascii=False), model),
-            )
-        try:
-            os.chmod(path, 0o600)
-            os.chmod(os.path.dirname(path), 0o700)
-        except OSError:
-            pass
-    except (OSError, sqlite3.Error):
+        rows = [f"[ti:{lyrics.title}]", f"[ar:{lyrics.artist}]",
+                f"[al:{lyrics.album}]", f"[cachekey:{key}]",
+                f"[model:{model}]"]
+        for line, text in zip(lyrics.lines, output):
+            minutes, remainder = divmod(max(0, line.time_ms), 60000)
+            seconds, millis = divmod(remainder, 1000)
+            rows.append(f"[{minutes:02d}:{seconds:02d}.{millis // 10:02d}]{text}")
+        temporary = path + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as f:
+            f.write("\n".join(rows) + "\n")
+        os.replace(temporary, path)
+        os.chmod(path, 0o600)
+    except OSError:
         pass
 
 
@@ -1584,6 +1573,114 @@ def fetch_lyrics(artist: str, title: str, album: str = "",
             cond.wait(min(remaining, 0.2))
 
 
+def _lyrics_cache_dir() -> str:
+    return os.path.expanduser("~/.cache/lyricsync/lyrics")
+
+
+def _lyrics_cache_path(artist: str, title: str) -> str:
+    # Include the artist to distinguish tracks that share a title. Keep names
+    # readable while excluding characters that are unsafe in filenames.
+    name = f"{artist} - {title}" if artist else title
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip(" .")
+    name = re.sub(r"\s+", " ", name)[:180] or "untitled"
+    return os.path.join(_lyrics_cache_dir(), name + ".lrc")
+
+
+def _lyrics_cache_load(artist: str, title: str) -> SyncedLyrics | None:
+    try:
+        with open(_lyrics_cache_path(artist, title), encoding="utf-8") as f:
+            raw = f.read()
+    except OSError:
+        return None
+    tags = dict(re.findall(r"^\[(provider|source|synced):(.*)\]$", raw,
+                           flags=re.MULTILINE))
+    provider = (tags.get("provider") or tags.get("source") or "").strip()
+    synced_tag = tags.get("synced", "").strip().lower()
+    if synced_tag == "false":
+        # Unsynced lyrics have no timestamps. Keep their metadata tags and
+        # plain body separate so parse_lrc doesn't treat them as synced.
+        meta = {
+            key.lower(): value for key, value in re.findall(
+                r"^\[(ti|ar|al):(.*)\]$", raw,
+                flags=re.MULTILINE | re.IGNORECASE)
+        }
+        body = "\n".join(
+            line for line in raw.splitlines()
+            if line.strip() and not _LRC_META_RE.match(line.strip())
+        )
+        lyrics = parse_plain_lyrics(
+            body,
+            title=meta.get("ti", "") or title,
+            artist=meta.get("ar", "") or artist,
+            album=meta.get("al", ""),
+        )
+    else:
+        lyrics = parse_lrc(raw)
+    if not lyrics.lines:
+        return None
+    lyrics.title = lyrics.title or title
+    lyrics.artist = lyrics.artist or artist
+    # Cached files store the original provider; fall back to "cache" for
+    # older files written before provider metadata was saved.
+    lyrics.source = provider or "cache"
+    lyrics.cached = True
+    return lyrics
+
+
+def _lyrics_cache_store(lyrics: SyncedLyrics) -> None:
+    if not lyrics.lines:
+        return
+    path = _lyrics_cache_path(lyrics.artist, lyrics.title)
+    rows = [f"[ti:{lyrics.title}]", f"[ar:{lyrics.artist}]",
+            f"[al:{lyrics.album}]"]
+    provider = lyrics.source.strip()
+    if provider and provider != "cache":
+        rows.append(f"[provider:{provider}]")
+    rows.append(f"[synced:{'true' if lyrics.synced else 'false'}]")
+    for line in lyrics.lines:
+        if lyrics.synced:
+            minutes, remainder = divmod(max(0, line.time_ms), 60000)
+            seconds, millis = divmod(remainder, 1000)
+            rows.append(
+                f"[{minutes:02d}:{seconds:02d}.{millis // 10:02d}]{line.text}"
+            )
+        else:
+            rows.append(line.text)
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        temporary = path + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as f:
+            f.write("\n".join(rows) + "\n")
+        os.replace(temporary, path)
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def fetch_cached_lyrics(artist: str, title: str, album: str = "",
+                        duration_s: float = 0,
+                        providers: list[LyricsProvider] | None = None
+                        ) -> SyncedLyrics | None:
+    cached = _lyrics_cache_load(artist, title)
+    forced = providers[0].name if providers and len(providers) == 1 else None
+    if cached is not None:
+        provider_ok = forced is None or cached.source == forced
+        # Legacy cache files have no provider tag (source == "cache"). Refresh
+        # them when possible so the saved provider can be populated, but still
+        # serve them as an offline fallback.
+        if cached.source != "cache" and provider_ok:
+            return cached
+    else:
+        provider_ok = True
+    lyrics = fetch_lyrics(artist, title, album, duration_s, providers)
+    if lyrics is not None:
+        _lyrics_cache_store(lyrics)
+        return lyrics
+    if cached is not None and provider_ok:
+        return cached
+    return None
+
+
 # ──────────────────────────── players ────────────────────────────────
 
 class Player(ABC):
@@ -2142,7 +2239,8 @@ class _PlaybackPoller:
     def _fetch_worker(self, artist: str, title: str, album: str,
                       dur_s: float, key: tuple[str, str]) -> None:
         try:
-            lyrics = fetch_lyrics(artist, title, album, dur_s, self.providers)
+            lyrics = fetch_cached_lyrics(artist, title, album, dur_s,
+                                         self.providers)
             if lyrics is not None:
                 lyrics, _ = transliterate_lyrics(lyrics, self.translit_mode)
         except Exception:
@@ -2314,7 +2412,10 @@ def output_once(lyrics: SyncedLyrics, translit_mode: str | None = None) -> None:
 
 def output_json(lyrics: SyncedLyrics, translit_mode: str | None = None) -> None:
     lyrics, mode = transliterate_lyrics(lyrics, translit_mode)
-    source = lyrics.source + (" cached" if lyrics.ai_cached else "")
+    source = lyrics.source
+    if ((lyrics.cached or lyrics.ai_cached)
+            and lyrics.source != "cache"):
+        source += " cached"
     if lyrics.ai_used:
         source += f" + AI:{lyrics.ai_model}"
     result = {
@@ -2322,6 +2423,7 @@ def output_json(lyrics: SyncedLyrics, translit_mode: str | None = None) -> None:
         "artist": lyrics.artist,
         "album": lyrics.album,
         "source": source,
+        "cached": bool(lyrics.cached or lyrics.ai_cached),
         "ai_model": lyrics.ai_model or None,
         "transliteration_mode": mode,
         "synced": lyrics.synced,
@@ -2451,7 +2553,8 @@ def output_tui(lyrics: SyncedLyrics | None, player: Player,
             if lyrics is None or h < 1 or w < 1:
                 return
             footer = f" Source:{lyrics.source}"
-            if lyrics.ai_cached:
+            if ((lyrics.cached or lyrics.ai_cached)
+                    and lyrics.source != "cache"):
                 footer += " cached"
             if lyrics.ai_used:
                 footer += f" + AI:{lyrics.ai_model or 'used'}"
@@ -2798,7 +2901,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ai", action="store_true",
                    help="Use AI for Hinglish transliteration (reads "
                         "~/.config/ai_api.env or AI_API_KEY / GROQ_API_KEY; "
-                        "caches in ~/.cache/lyricsync/ai.sqlite3 and falls "
+                        "caches per-song .lrc files in "
+                        "~/.cache/lyricsync/ai/ and falls "
                         "back to the built-in rules")
     p.add_argument("--ai-model", type=str, default=None,
                    help="AI model override (default depends on provider, "
@@ -2905,7 +3009,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     else:
         print(f"Fetching lyrics for: {artist} — {title}", file=sys.stderr)
-        lyrics = fetch_lyrics(artist, title, album, dur_s, providers)
+        lyrics = fetch_cached_lyrics(artist, title, album, dur_s, providers)
         if lyrics is None:
             print("No lyrics found from any provider.", file=sys.stderr)
         elif not lyrics.synced and (args.once or args.json_output):
