@@ -5,7 +5,7 @@ set -o pipefail
 # ~/.bashrc. Add the user-local bin directory so sweather.py is found.
 export PATH="$HOME/.local/bin:$PATH"
 
-out=$(sweather.py fittja --json --compact 2>/dev/null) || {
+out=$(sweather fittja --json --compact 2>/dev/null) || {
   echo '{"text":"󰖪","tooltip":"Weather unavailable","class":"error"}'
   exit 0
 }

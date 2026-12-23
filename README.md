@@ -200,6 +200,7 @@ The `etc/` directory contains files that are **not** deployed by `setup.sh`:
 - `etc/Audio Presets/` — EasyEffects presets
 - `etc/sweather.py` — weather CLI used by the Waybar weather module; place it in your `PATH` (for example `~/.local/bin`)
 - `etc/lyricsync.py` — terminal lyrics synchronization tool (uses the AI keys managed by `ai_api.sh`)
+- `etc/spotify-save.py` — saves Spotify playlists, albums, artists and single tracks as tagged Ogg Opus archives by default (or FLAC with `--format flac`), with matching metadata and cover art; artist archives collapse duplicate recordings across releases by default (`--keep-duplicates` keeps every release track); place it in your `PATH` (for example symlink it to `~/.local/bin/spotify-save`)
 - `etc/.peaclock/config` — peaclock configuration; copy it to `~/.peaclock/config`
 - `etc/Github_setup.txt` — my personal SSH/Git setup notes, not a template to follow
 
