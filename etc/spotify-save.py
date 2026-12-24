@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""spotify-save — save Spotify playlists, albums, artists or a single track as a tagged Opus/FLAC archive.
+"""spotify-save — save Spotify playlists, albums, artists or a single track as a tagged true-FLAC/Opus archive.
 
 One-file tool. On first run it bootstraps its own Python virtual environment
 under ~/.local/share/spotify-save/venv (requires network access to PyPI).
 
 Pipeline:
   Spotify partner GraphQL API (anonymous web-player token) -> Deezer + iTunes
-  Search enrichment -> hand-built .spotdl input -> spotdl/yt-dlp from YouTube
-  Music as Ogg Opus (default, direct stream copy) or 16-bit FLAC (--format flac)
-  -> tagged audio with embedded cover -> cover.jpg, playlist/album/artist/track
-  JSON + CSV + M3U8, README.md.
+  Search enrichment -> installed Flacora extensions (Odesli resolves each
+  Spotify track to Tidal, falling back to Tidal search from Spotify
+  ISRC/title/artist/duration; Nereus downloads true lossless FLAC at the highest
+  available quality) -> tagged FLAC with embedded cover -> cover.jpg,
+  playlist/album/artist/track JSON + CSV + M3U8, README.md.
+  --format opus keeps the legacy spotdl/yt-dlp YouTube Music path.
 
 Usage:
   spotify-save [options] URL [URL ...]
@@ -27,12 +29,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
 import os
+import platform
 import re
 import shutil
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -43,7 +47,7 @@ from pathlib import Path
 
 VERSION = "1.4.0"
 
-HELP_TEXT = """spotify-save — save Spotify playlists, albums, artists and songs as tagged Opus/FLAC archives
+HELP_TEXT = """spotify-save — save Spotify playlists, albums, artists and songs as tagged true-FLAC/Opus archives
 
 Usage:
   spotify-save [options] URL [URL ...]
@@ -59,7 +63,8 @@ URLs:
 Each playlist is saved to <dest>/<Playlist Name>/, each album to
 <dest>/<Artist> - <Album Name>/, each artist to <dest>/<Artist Name>/ and
 each song to <dest>/<Artist> - <Title>/:
-  NN - Artist - Title.opus ...   Ogg Opus (default) or FLAC (--format flac)
+  NN - Artist - Title.flac ...   True lossless FLAC from Tidal via Flacora
+                                  (default) or Opus (--format opus)
   cover.jpg                      playlist/album cover, artist portrait or
                                   best-resolution track artwork
   playlist.json/csv/m3u8         (or album.json/csv/m3u8, artist.json/csv/m3u8,
@@ -71,7 +76,8 @@ Options:
       --data-dir DIR   Cache and working directory
                        (default: ~/.local/share/spotify-save)
   -t, --threads N      Concurrent downloads for the initial pass (default: 3)
-      --format FMT     Audio format: opus (default) or flac
+      --format FMT     Audio format: flac (default; Flacora/Tidal true FLAC)
+                       or opus (legacy YouTube Music/spotdl)
   -y, --yes            Skip the download-size confirmation prompt (y/N)
       --metadata-only  Fetch and enrich metadata only; do not download audio
       --skip-itunes    Do not query the iTunes Search API
@@ -80,25 +86,34 @@ Options:
                        archives (default: collapse them to one copy)
       --no-retries     Skip retry passes after the initial download pass
       --server         Start a web page for submitting Spotify links from another device
+                       (FLAC or Opus can be chosen per link)
       --host HOST      Server bind address (default: 0.0.0.0 with --server)
       --port PORT      Server port (default: 8765)
-  -v, --verbose        Stream full spotdl download output to the terminal
+  -v, --verbose        Stream full Flacora/spotdl download output to the terminal
       --version        Print version and exit
   -h, --help           Show this help and exit
 
 Notes:
+  - FLAC downloads use the installed Flacora Nereus extension, which downloads
+    the true lossless Tidal FLAC stream at the highest available quality
+    (Hi-Res 24-bit when available, falling back to CD lossless 16-bit/44.1 kHz).
+    Each track is resolved from Spotify to Tidal via Flacora's Odesli extension,
+    with a Tidal search fallback (using Spotify ISRC/title/artist/duration) when
+    Odesli has no link. No lossy source and no lossy transcode are involved.
+  - --format opus opts into the legacy spotdl/yt-dlp YouTube Music path.
+    Existing Opus files are left untouched when saving FLAC into the same
+    folder; pass --format opus explicitly to resume an old Opus archive.
   - Existing files are skipped, so re-running a URL resumes an interrupted job.
   - Before downloading, the estimated size is shown in GiB and you are asked
     to confirm with y/N. Use --yes for scripts or non-interactive runs.
-  - Both formats carry the same full metadata, tags and embedded cover; Opus
-    stores the YouTube Music source stream directly (~130–160 kbps, ~6–7x
-    smaller), while FLAC wraps the decoded source losslessly (16-bit stereo).
+  - Both formats carry the same full metadata, tags and embedded cover.
   - An artist archive saves the artist's own Spotify discography (albums, EPs
     and singles) in chronological order; appears-on credits are not included.
     Duplicate recordings across singles/albums are collapsed to one copy by
     default (matching metadata and identical downloaded audio are pruned);
     use --keep-duplicates to keep every release track.
-  - Requires ffmpeg and ffprobe on PATH (provided by the system).
+  - Requires ffmpeg and ffprobe on PATH (provided by the system), and Flacora
+    installed with its Nereus downloader extension (and ideally Odesli).
   - First run sets up a private venv in ~/.local/share/spotify-save/venv.
     Installing `uv` (e.g. `sudo pacman -S uv`) makes dependency setup much faster.
 """
@@ -259,6 +274,10 @@ UA = (
 )
 SPOTIFY_SESSION = requests.Session()
 SPOTIFY_SESSION.headers.update({"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
+
+TIDAL_TRACK_RE = re.compile(
+    r"https?://(?:listen\.)?tidal\.com/(?:track|browse/track)/(\d+)"
+)
 
 HASH_PLAYLIST = "5c94045b048151be305a86df3e5c339309cbe07082e2f7975dbf14b055b06e6b"
 HASH_TRACK = "e7b1bf4e95cb3d733d48b442f93006e9712fd504e8b88d7a82e6e3bac9306a6b"
@@ -558,12 +577,22 @@ def read_audio(path: Path):
     tags_flat = {k: (v[0] if len(v) == 1 else v) for k, v in sorted(tags.items())}
     sha256, md5 = file_hashes(path)
     st = path.stat()
-    yt_url = None
+    source_url = None
     c = tags.get("comment")
     if c:
         m = re.search(r"https?://[^\s]+", c[0])
         if m:
-            yt_url = m.group(0)
+            source_url = m.group(0).rstrip(").,;")
+    tidal_url = None
+    if source_url:
+        m = TIDAL_TRACK_RE.search(source_url)
+        if m:
+            tidal_url = f"https://tidal.com/track/{m.group(1)}"
+    yt_url = None
+    if source_url and re.search(
+        r"(?:youtube\.com|youtu\.be|music\.youtube\.com)", source_url, re.I
+    ):
+        yt_url = source_url
     yt_id = None
     if yt_url:
         m = re.search(r"[?&]v=([A-Za-z0-9_-]{6,})", yt_url)
@@ -581,6 +610,8 @@ def read_audio(path: Path):
         "sha256": sha256,
         "md5": md5,
         "size_bytes": st.st_size,
+        "source_url": source_url,
+        "tidal_url": tidal_url,
         "youtube_url": yt_url,
         "youtube_video_id": yt_id,
         "audio_md5_hex": audio_md5_hex,
@@ -2119,8 +2150,8 @@ def _prune_exact_audio_duplicates(meta: dict, dest: Path, fmt: str):
     """Drop downloaded artist tracks whose encoded audio stream is identical.
 
     Metadata dedupe catches known re-releases before download; this catches
-    cases where different Spotify entries resolve to the same YouTube Music
-    stream. Keeps the best representative (ISRC, earliest release date, first
+    cases where different Spotify entries resolve to the same downloaded
+    audio stream. Keeps the best representative (ISRC, earliest release date, first
     discography position), deletes the duplicate file, renumbers positions and
     renames remaining files so the archive stays contiguous.
     """
@@ -2674,8 +2705,8 @@ def build_archive(
 # Download + retries
 # ---------------------------------------------------------------------------
 
-AUDIO_FORMATS = ("opus", "flac")
-FORMAT_LABEL = {"opus": "Opus", "flac": "FLAC"}
+AUDIO_FORMATS = ("flac", "opus")
+FORMAT_LABEL = {"flac": "FLAC", "opus": "Opus"}
 
 
 def detect_archive_format(dest: Path):
@@ -2717,7 +2748,7 @@ def detect_archive_format(dest: Path):
     return None
 
 
-def saved_positions(dest: Path, fmt: str = "opus"):
+def saved_positions(dest: Path, fmt: str = "flac"):
     have = set()
     if not dest.exists():
         return have
@@ -2728,9 +2759,726 @@ def saved_positions(dest: Path, fmt: str = "opus"):
     return have
 
 
-def get_missing(meta, dest: Path, fmt: str = "opus"):
+def get_missing(meta, dest: Path, fmt: str = "flac"):
     have = saved_positions(dest, fmt)
     return [t for t in meta["tracks"] if not t.get("skip") and int(t["position"]) not in have]
+
+
+# ---------------------------------------------------------------------------
+# Flacora (Tidal true FLAC) download backend
+# ---------------------------------------------------------------------------
+
+FLACORA_DEFAULT_QUALITY = "hires"
+FLACORA_DEFAULT_FALLBACK = "cd"
+FLACORA_EXT_TIMEOUT = 900
+
+
+def _flacora_root() -> Path:
+    env = os.environ.get("FLACORA_HOME")
+    if env:
+        return Path(env).expanduser()
+    xdg = os.environ.get("XDG_DATA_HOME")
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
+    return base / "flacora"
+
+
+def _flacora_platform_key() -> str:
+    sysname = platform.system().lower()
+    mach = (platform.machine() or "").lower()
+    arm = mach in ("arm64", "aarch64")
+    if sysname == "windows":
+        return "windows-x64"
+    if sysname == "darwin":
+        return "macos-arm64" if arm else "macos-x64"
+    return "linux-arm64" if arm else "linux-x64"
+
+
+def _flacora_extension_executable(ext_id: str):
+    root = _flacora_root()
+    ext_dir = root / "extensions" / ext_id
+    manifest = ext_dir / "extension.json"
+    if manifest.exists():
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            rel = (data.get("executable") or {}).get(_flacora_platform_key())
+            if rel:
+                cand = ext_dir / rel
+                if cand.is_file():
+                    return cand
+        except Exception:
+            pass
+    bin_dir = ext_dir / "bin"
+    if bin_dir.exists():
+        for folder in sorted(bin_dir.glob("*")):
+            for name in (ext_id, f"{ext_id}.exe"):
+                cand = folder / name
+                if cand.is_file():
+                    return cand
+    return None
+
+
+def _flacora_quality_options():
+    quality = FLACORA_DEFAULT_QUALITY
+    fallback = FLACORA_DEFAULT_FALLBACK
+    try:
+        data = json.loads(
+            (_flacora_root() / "settings.json").read_text(encoding="utf-8")
+        )
+        opts = data.get("options") or {}
+        q = str(opts.get("nereus/quality") or "").strip().lower()
+        f = str(opts.get("nereus/fallback") or "").strip().lower()
+        if q in ("lossless", "hires"):
+            quality = q
+        if f in ("off", "cd"):
+            fallback = f
+    except Exception:
+        pass
+    return quality, fallback
+
+
+def _flacora_events(output: str):
+    events = []
+    for line in (output or "").splitlines():
+        line = line.strip()
+        if not line.startswith("@flacora "):
+            continue
+        try:
+            ev = json.loads(line[len("@flacora "):])
+        except Exception:
+            continue
+        if isinstance(ev, dict):
+            events.append(ev)
+    return events
+
+
+def _extract_tidal_url(output: str):
+    for ev in _flacora_events(output):
+        if ev.get("event") != "links":
+            continue
+        links = ev.get("links")
+        if not isinstance(links, dict):
+            continue
+        for key, value in links.items():
+            if str(key).strip().lower() == "tidal" and isinstance(value, str):
+                m = TIDAL_TRACK_RE.search(value)
+                if m:
+                    return f"https://tidal.com/track/{m.group(1)}"
+    m = TIDAL_TRACK_RE.search(output or "")
+    if m:
+        return f"https://tidal.com/track/{m.group(1)}"
+    return None
+
+
+def _flacora_last_message(output: str) -> str:
+    for line in reversed((output or "").splitlines()):
+        s = line.strip()
+        if not s or s.startswith("@flacora "):
+            continue
+        if re.fullmatch(r"\d+/\d+ segments, .*", s):
+            continue
+        return s
+    return "no output"
+
+
+def _run_flacora_extension(
+    executable: Path,
+    args: list,
+    workdir: Path,
+    timeout: float = FLACORA_EXT_TIMEOUT,
+):
+    env = dict(os.environ)
+    env["FLACORA_EVENTS"] = "1"
+    env["PYTHONUNBUFFERED"] = "1"
+    try:
+        proc = subprocess.run(
+            [str(executable), *args],
+            cwd=str(workdir),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+        )
+        return proc.returncode, proc.stdout or ""
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout or ""
+        if isinstance(out, bytes):
+            out = out.decode("utf-8", "replace")
+        return 124, f"{out}\nError: timed out after {timeout}s"
+    except Exception as exc:
+        return 1, f"Error: {exc}"
+
+
+def _save_flacora_link_cache(cache_path: Path, cache: dict, lock: threading.Lock):
+    with lock:
+        payload = json.dumps(cache, ensure_ascii=False, indent=2, sort_keys=True)
+    try:
+        tmp = cache_path.with_name(
+            f"{cache_path.name}.tmp{os.getpid()}-{threading.get_ident()}"
+        )
+        tmp.write_text(payload, encoding="utf-8")
+        tmp.replace(cache_path)
+    except Exception:
+        pass
+
+
+def _norm_match_text(text: str) -> str:
+    s = unicodedata.normalize("NFKD", str(text or "")).casefold()
+    s = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", s)
+    s = s.replace("&", " and ")
+    s = re.sub(r"[^\w]+", " ", s, flags=re.UNICODE)
+    return " ".join(s.split())
+
+
+def _norm_isrc(value) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(value or "").upper())
+
+
+_TIDAL_AUTH_URL = "https://auth.odskyler.workers.dev/token"
+_TIDAL_API_BASE = "https://api.tidal.com/v1"
+_TIDAL_TOKEN_LOCK = threading.Lock()
+_TIDAL_TOKEN = {"value": "", "expires_at": 0.0}
+
+
+def _tidal_access_token(force: bool = False) -> str:
+    now = time.time()
+    with _TIDAL_TOKEN_LOCK:
+        if (
+            not force
+            and _TIDAL_TOKEN["value"]
+            and _TIDAL_TOKEN["expires_at"] > now + 60
+        ):
+            return _TIDAL_TOKEN["value"]
+        try:
+            resp = requests.get(
+                _TIDAL_AUTH_URL, headers={"User-Agent": UA}, timeout=25
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as exc:
+            raise RuntimeError(f"Tidal auth request failed: {exc}") from exc
+        token = str(data.get("access_token") or "")
+        if not token:
+            raise RuntimeError("Tidal auth response did not include an access token")
+        try:
+            ttl = float(data.get("expires_in") or 3600)
+        except (TypeError, ValueError):
+            ttl = 3600.0
+        _TIDAL_TOKEN["value"] = token
+        _TIDAL_TOKEN["expires_at"] = now + max(60.0, ttl)
+        return token
+
+
+def _tidal_search_candidates(query: str, log_chunks: list) -> list:
+    market = (os.environ.get("FLACORA_TIDAL_COUNTRY") or "US").strip() or "US"
+    params = {"query": query, "limit": 25, "countryCode": market}
+    log_chunks.append(f"Tidal search: {query!r} (market {market})")
+    try:
+        resp = None
+        for attempt in (1, 2):
+            token = _tidal_access_token(force=attempt == 2)
+            resp = requests.get(
+                f"{_TIDAL_API_BASE}/search/tracks",
+                params=params,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "User-Agent": UA,
+                    "Accept": "application/json",
+                },
+                timeout=25,
+            )
+            if resp.status_code == 401 and attempt == 1:
+                continue
+            break
+        if resp is None:
+            return []
+        if resp.status_code >= 400:
+            raise RuntimeError(f"HTTP {resp.status_code}")
+        data = resp.json()
+    except Exception as exc:
+        raise RuntimeError(str(exc)) from exc
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return []
+    return [item for item in items if isinstance(item, dict)]
+
+
+def _match_tidal_candidate(track: dict, items: list):
+    want_isrc = _norm_isrc(track.get("isrc"))
+    want_title = _norm_match_text(track.get("title") or "")
+    want_album = _norm_match_text(track.get("album") or "")
+    raw_artists = track.get("artists") or []
+    if isinstance(raw_artists, str):
+        raw_artists = [raw_artists]
+    artist_names = [str(a) for a in raw_artists if a]
+    primary = str(track.get("primary_artist") or "").strip()
+    if primary and primary not in artist_names:
+        artist_names.insert(0, primary)
+    want_artists = [n for n in (_norm_match_text(a) for a in artist_names) if n]
+    want_dur = 0.0
+    try:
+        if track.get("duration_ms"):
+            want_dur = float(track["duration_ms"]) / 1000.0
+        elif track.get("duration_sec"):
+            want_dur = float(track["duration_sec"])
+    except (TypeError, ValueError):
+        want_dur = 0.0
+    if not want_title:
+        return None
+
+    best = None
+    best_rank = None
+    for item in items:
+        if item.get("streamReady") is False or item.get("allowStreaming") is False:
+            continue
+        cand_title = _norm_match_text(item.get("title") or "")
+        if not cand_title:
+            continue
+        title_score = fuzz.token_set_ratio(want_title, cand_title) / 100.0
+
+        cand_artists = []
+        for a in item.get("artists") or []:
+            if isinstance(a, dict) and a.get("name"):
+                cand_artists.append(str(a["name"]))
+        if not cand_artists and isinstance(item.get("artist"), dict):
+            name = item["artist"].get("name")
+            if name:
+                cand_artists.append(str(name))
+        cand_artist_norms = [
+            n for n in (_norm_match_text(a) for a in cand_artists) if n
+        ]
+        artist_score = 0.0
+        for ca in cand_artist_norms:
+            for wa in want_artists:
+                artist_score = max(
+                    artist_score, fuzz.token_set_ratio(wa, ca) / 100.0
+                )
+
+        cand_dur = 0.0
+        try:
+            if item.get("duration"):
+                cand_dur = float(item["duration"])
+        except (TypeError, ValueError):
+            cand_dur = 0.0
+        dur_diff = abs(want_dur - cand_dur) if want_dur and cand_dur else None
+
+        isrc_match = bool(
+            want_isrc and want_isrc == _norm_isrc(item.get("isrc"))
+        )
+        album_obj = item.get("album")
+        if isinstance(album_obj, dict):
+            cand_album = str(album_obj.get("title") or "")
+        elif isinstance(album_obj, str):
+            cand_album = album_obj
+        else:
+            cand_album = ""
+        cand_album_norm = _norm_match_text(cand_album)
+        album_score = 0.0
+        if want_album and cand_album_norm:
+            album_score = fuzz.token_set_ratio(want_album, cand_album_norm) / 100.0
+
+        accepted = False
+        if isrc_match and title_score >= 0.75 and (
+            dur_diff is None or dur_diff <= 20
+        ):
+            accepted = True
+        elif (
+            title_score >= 0.9
+            and (not want_artists or artist_score >= 0.85)
+            and (dur_diff is None or dur_diff <= 10)
+        ):
+            accepted = True
+        if not accepted:
+            continue
+        rank = (
+            1 if isrc_match else 0,
+            title_score,
+            artist_score,
+            album_score,
+            -(dur_diff or 0.0),
+        )
+        if best_rank is None or rank > best_rank:
+            best = item
+            best_rank = rank
+    return best
+
+
+def _resolve_tidal_via_search(track: dict, log_chunks: list) -> str:
+    title = str(track.get("title") or "").strip()
+    artist = str(track.get("primary_artist") or "").strip()
+    if not artist:
+        artists = track.get("artists") or []
+        if isinstance(artists, list) and artists:
+            artist = str(artists[0]).strip()
+    if not title:
+        raise RuntimeError("track has no title for Tidal search")
+    queries = []
+    if artist:
+        queries.append(f"{artist} {title}")
+    queries.append(title)
+    seen = set()
+    errors = []
+    for query in queries:
+        key = query.strip().casefold()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        try:
+            items = _tidal_search_candidates(query, log_chunks)
+        except Exception as exc:
+            errors.append(str(exc))
+            log_chunks.append(f"Tidal search error: {exc}")
+            continue
+        match = _match_tidal_candidate(track, items)
+        if match is not None and match.get("id") is not None:
+            names = ", ".join(
+                str(a.get("name"))
+                for a in (match.get("artists") or [])
+                if isinstance(a, dict) and a.get("name")
+            )
+            log_chunks.append(
+                f"Tidal search matched: {match.get('title')} — {names} "
+                f"(id {match['id']}, isrc {match.get('isrc') or 'unknown'})"
+            )
+            return f"https://tidal.com/track/{match['id']}"
+        if items:
+            log_chunks.append(
+                f"Tidal search: {len(items)} result(s), no confident match"
+            )
+    detail = f" ({'; '.join(errors)})" if errors else ""
+    raise RuntimeError(f"no confident Tidal search match{detail}")
+
+
+def _resolve_tidal_url(
+    track: dict,
+    spotify_url: str,
+    workdir: Path,
+    cache: dict,
+    cache_lock: threading.Lock,
+    cache_path: Path,
+    log_chunks: list,
+) -> str:
+    with cache_lock:
+        cached = cache.get(spotify_url)
+    if cached:
+        return cached
+    errors = []
+    resolver = _flacora_extension_executable("odesli")
+    if resolver is not None:
+        last_error = "unknown error"
+        for attempt in range(1, 3):
+            log_chunks.append(f"$ {resolver} {spotify_url}  # attempt {attempt}")
+            rc, output = _run_flacora_extension(
+                resolver, [spotify_url], workdir, timeout=60
+            )
+            if output:
+                log_chunks.append(output.rstrip())
+            tidal_url = _extract_tidal_url(output)
+            if rc == 0 and tidal_url:
+                with cache_lock:
+                    cache[spotify_url] = tidal_url
+                _save_flacora_link_cache(cache_path, cache, cache_lock)
+                return tidal_url
+            last_error = f"rc={rc}: {_flacora_last_message(output)}"
+            low = last_error.casefold()
+            if (
+                "found this track on no other service" in low
+                or "doesn't know this link" in low
+            ):
+                break
+            if attempt < 2:
+                time.sleep(2)
+        errors.append(f"Odesli: {last_error}")
+    else:
+        errors.append("Odesli extension not installed")
+    log_chunks.append("Falling back to Tidal search from Spotify metadata ...")
+    try:
+        tidal_url = _resolve_tidal_via_search(track, log_chunks)
+    except Exception as exc:
+        errors.append(f"Tidal search: {exc}")
+        raise RuntimeError(
+            "could not resolve Tidal link (" + "; ".join(errors) + ")"
+        ) from exc
+    with cache_lock:
+        cache[spotify_url] = tidal_url
+    _save_flacora_link_cache(cache_path, cache, cache_lock)
+    return tidal_url
+
+
+def _flacora_track_filename(position: int, digits: int, artist: str, title: str) -> str:
+    artist = sanitize_component(artist or "Unknown Artist", 140)
+    title = sanitize_component(title or "Untitled", 140)
+    prefix = f"{int(position):0{digits}d} - "
+    suffix = ".flac"
+    max_bytes = 240 - len(prefix.encode("utf-8")) - len(suffix.encode("utf-8"))
+    stem = f"{artist} - {title}"
+    while len(stem.encode("utf-8")) > max_bytes and len(title) > 1:
+        title = title[:-1].rstrip()
+        stem = f"{artist} - {title}" if title else artist
+    while len(stem.encode("utf-8")) > max_bytes and len(artist) > 1:
+        artist = artist[:-1].rstrip()
+        stem = f"{artist} - {title}" if title else artist
+    return f"{prefix}{stem}{suffix}"
+
+
+def _flacora_download_one(
+    track: dict,
+    dest: Path,
+    workdir: Path,
+    digits: int,
+    cache: dict,
+    cache_lock: threading.Lock,
+    cache_path: Path,
+    quality: str,
+    fallback: str,
+    nereus: Path,
+):
+    pos = int(track["position"])
+    title = track.get("title") or "Untitled"
+    artist = track.get("primary_artist") or (
+        (track.get("artists") or ["Unknown Artist"])[0]
+    )
+    spotify_url = track.get("spotify_url") or track.get("url") or ""
+    log_chunks = [f"=== pos {pos}: {title} — {artist} ({spotify_url}) ==="]
+    staging = None
+    try:
+        if not spotify_url:
+            raise RuntimeError("track has no Spotify URL")
+        tidal_url = _resolve_tidal_url(
+            track, spotify_url, workdir, cache, cache_lock, cache_path, log_chunks
+        )
+        staging = Path(tempfile.mkdtemp(prefix=".spotify-save-flacora-", dir=str(dest)))
+        cmd_args = [
+            tidal_url,
+            "--quality",
+            quality,
+            "--fallback",
+            fallback,
+            "--output",
+            str(staging),
+        ]
+        log_chunks.append(f"$ {nereus} {' '.join(cmd_args)}")
+        rc, output = _run_flacora_extension(
+            nereus, cmd_args, workdir, timeout=FLACORA_EXT_TIMEOUT
+        )
+        if output:
+            log_chunks.append(output.rstrip())
+        if rc != 0:
+            raise RuntimeError(
+                f"Flacora Nereus failed for {tidal_url} "
+                f"(rc={rc}: {_flacora_last_message(output)})"
+            )
+        flacs = [
+            p for p in staging.glob("*.flac") if p.is_file() and p.stat().st_size > 0
+        ]
+        if not flacs:
+            raise RuntimeError(
+                "Flacora Nereus did not save a FLAC file "
+                f"({_flacora_last_message(output)})"
+            )
+        src = max(flacs, key=lambda p: p.stat().st_size)
+        # Validate that Nereus produced a real FLAC container before tagging.
+        audio = FLAC(str(src))
+        if not audio.info or int(audio.info.sample_rate) <= 0:
+            raise RuntimeError("Flacora Nereus output is not a valid FLAC file")
+        del audio
+        cover = _download_track_cover(track)
+        if not cover:
+            try:
+                embedded = FLAC(str(src))
+                if embedded.pictures:
+                    cover = embedded.pictures[0].data
+            except Exception:
+                pass
+        if not cover:
+            try:
+                cover = (workdir / "pl_cover.jpg").read_bytes()
+            except Exception:
+                cover = None
+        tag_track = dict(track)
+        tag_track["comment"] = tidal_url
+        tag_track["youtube_url"] = None
+        tag_track["download_url"] = None
+        _write_audio_metadata(src, tag_track, "flac", cover)
+        target = dest / _flacora_track_filename(pos, digits, artist, title)
+        os.replace(src, target)
+        quality_text = ""
+        for ev in _flacora_events(output):
+            if ev.get("event") == "quality" and ev.get("text"):
+                quality_text = str(ev["text"])
+        return {
+            "position": pos,
+            "ok": True,
+            "path": target,
+            "tidal_url": tidal_url,
+            "quality": quality_text,
+            "log": "\n".join(log_chunks),
+        }
+    except Exception as exc:
+        log_chunks.append(f"Error: {exc}")
+        return {
+            "position": pos,
+            "ok": False,
+            "error": str(exc),
+            "log": "\n".join(log_chunks),
+        }
+    finally:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def _flacora_download_batch(
+    meta: dict,
+    tracks: list,
+    dest: Path,
+    workdir: Path,
+    tag: str,
+    threads: int,
+    verbose: bool,
+    cache: dict,
+    cache_lock: threading.Lock,
+    cache_path: Path,
+):
+    if not tracks:
+        return None
+    logs_dir = workdir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    log_file = logs_dir / f"{tag}_{stamp}_flacora.log"
+    nereus = _flacora_extension_executable("nereus")
+    if nereus is None:
+        raise RuntimeError(
+            "Flacora's Nereus downloader extension is not installed "
+            f"(looked in {_flacora_root() / 'extensions' / 'nereus'})"
+        )
+    quality, fallback = _flacora_quality_options()
+    digits = max(2, len(str(meta["total_items"])))
+    workers = max(1, min(int(threads), len(tracks)))
+    print(
+        f"  Flacora (Tidal true FLAC, quality={quality}, fallback={fallback}) "
+        f"downloading {len(tracks)} track(s) with threads={workers} ...",
+        flush=True,
+    )
+    with log_file.open("w", encoding="utf-8") as lf, ThreadPoolExecutor(
+        max_workers=workers
+    ) as ex:
+        futs = {
+            ex.submit(
+                _flacora_download_one,
+                t,
+                dest,
+                workdir,
+                digits,
+                cache,
+                cache_lock,
+                cache_path,
+                quality,
+                fallback,
+                nereus,
+            ): t
+            for t in tracks
+        }
+        for fut in as_completed(futs):
+            t = futs[fut]
+            pos = int(t["position"])
+            try:
+                res = fut.result()
+            except Exception as exc:
+                res = {
+                    "position": pos,
+                    "ok": False,
+                    "error": str(exc),
+                    "log": f"=== pos {pos}: unexpected error ===\n{exc}",
+                }
+            lf.write(res.get("log") or "")
+            lf.write("\n\n")
+            lf.flush()
+            if verbose and res.get("log"):
+                for line in (res.get("log") or "").splitlines():
+                    print(f"    [{pos:0{digits}d}] {line}", flush=True)
+            if res.get("ok"):
+                q = res.get("quality") or "FLAC"
+                print(
+                    f"    pos {pos}: saved {res['path'].name} — Tidal {res['tidal_url']} ({q})",
+                    flush=True,
+                )
+            else:
+                print(f"    pos {pos}: FAILED — {res.get('error')}", flush=True)
+    return log_file
+
+
+def _download_all_flacora(
+    meta: dict,
+    dest: Path,
+    workdir: Path,
+    threads: int,
+    verbose: bool,
+    retries: bool,
+):
+    cache_path = workdir / "flacora_tidal_links.json"
+    cache = {}
+    try:
+        loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            cache = {str(k): str(v) for k, v in loaded.items() if isinstance(v, str)}
+    except Exception:
+        cache = {}
+    cache_lock = threading.Lock()
+    by_pos = {
+        int(t["position"]): t for t in meta.get("tracks", []) if not t.get("skip")
+    }
+    missing = get_missing(meta, dest, "flac")
+
+    if missing:
+        print(f"  Downloading {len(missing)} track(s) with threads={threads} ...", flush=True)
+        sub = [
+            by_pos[int(t["position"])]
+            for t in missing
+            if int(t["position"]) in by_pos
+        ]
+        log_file = _flacora_download_batch(
+            meta, sub, dest, workdir, "initial", threads, verbose, cache, cache_lock, cache_path
+        )
+        if log_file:
+            print(f"  initial pass log: {log_file}", flush=True)
+        missing = _progress(meta, dest, "initial pass", "flac")
+    else:
+        print("  All tracks already present; nothing to download.", flush=True)
+
+    if missing and retries:
+        retry_threads = [2, 1, 1] if threads >= 3 else [1, 1, 1]
+        no_progress = 0
+        for idx, th in enumerate(retry_threads, 1):
+            if not missing:
+                break
+            before = len(missing)
+            print(
+                f"  Retry pass {idx}/{len(retry_threads)}: {before} missing track(s), threads={th} ...",
+                flush=True,
+            )
+            time.sleep(min(3 * idx, 6))
+            current_missing = get_missing(meta, dest, "flac")
+            sub = [
+                by_pos[int(t["position"])]
+                for t in current_missing
+                if int(t["position"]) in by_pos
+            ]
+            log_file = _flacora_download_batch(
+                meta, sub, dest, workdir, f"retry{idx}", th, verbose, cache, cache_lock, cache_path
+            )
+            if log_file:
+                print(f"  retry{idx} pass log: {log_file}", flush=True)
+            missing = _progress(meta, dest, f"retry pass {idx}", "flac")
+            if len(missing) == before:
+                no_progress += 1
+            else:
+                no_progress = 0
+            if no_progress >= 2 and idx >= 2:
+                print("  Retry passes are not making progress; stopping retries.", flush=True)
+                break
+
+    return get_missing(meta, dest, "flac")
 
 
 def run_spotdl(
@@ -2805,7 +3553,7 @@ def run_spotdl(
     return rc, log_file
 
 
-def _progress(meta, dest: Path, prefix: str, fmt: str = "opus"):
+def _progress(meta, dest: Path, prefix: str, fmt: str = "flac"):
     expected = [t for t in meta["tracks"] if not t.get("skip")]
     have = saved_positions(dest, fmt)
     missing = [t for t in expected if int(t["position"]) not in have]
@@ -2913,9 +3661,11 @@ def download_all(
     threads: int,
     verbose=False,
     retries=True,
-    fmt: str = "opus",
+    fmt: str = "flac",
 ):
     dest.mkdir(parents=True, exist_ok=True)
+    if fmt == "flac":
+        return _download_all_flacora(meta, dest, workdir, threads, verbose, retries)
     single = meta.get("kind") == "track"
     by_pos = {int(s["list_position"]): s for s in songs}
     missing = get_missing(meta, dest, fmt)
@@ -3089,8 +3839,8 @@ def normalize_opus_tags(dest: Path):
             pass
 
 
-def normalize_position_filenames(dest: Path, digits: int, fmt: str = "opus"):
-    """Rename spotdl's position-prefixed files to a consistent zero-padded width."""
+def normalize_position_filenames(dest: Path, digits: int, fmt: str = "flac"):
+    """Rename position-prefixed files to a consistent zero-padded width."""
     if not dest.exists():
         return
     for p in sorted(dest.glob(f"*.{fmt}")):
@@ -3265,7 +4015,7 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
     kind = meta.get("kind", "playlist")
     stem = {"playlist": "playlist", "album": "album", "artist": "artist"}.get(kind, "track")
     digits = max(2, len(str(meta["total_items"])))
-    fmt = meta.get("audio_format") or detect_archive_format(dest) or "opus"
+    fmt = meta.get("audio_format") or detect_archive_format(dest) or "flac"
     fmt_label = FORMAT_LABEL.get(fmt, fmt)
     if fmt == "opus":
         normalize_opus_tags(dest)
@@ -3434,6 +4184,8 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
             "bits_per_sample": info.get("bits_per_sample"),
             "bitrate_kbps": round(fl["size_bytes"] * 8 / dur / 1000, 1) if dur else None,
             "embedded_cover": fl["picture"],
+            "source_url": fl.get("source_url"),
+            "tidal_url": fl.get("tidal_url"),
             "youtube_url": fl.get("youtube_url"),
             "youtube_video_id": fl.get("youtube_video_id"),
         }
@@ -3577,23 +4329,36 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
             "bits_per_sample": bit_depths.most_common(1)[0][0] if bit_depths else None,
             "channels": channels_c.most_common(1)[0][0] if channels_c else None,
             "source": (
-                "YouTube Music — best available non-Premium audio stream (Opus, "
-                "~130–160 kbps VBR, 48/44.1 kHz stereo), decoded and encoded to FLAC"
+                "Tidal — true lossless FLAC downloaded via Flacora (Odesli resolves "
+                "each Spotify track to Tidal; Nereus downloads at the highest available "
+                "quality: Hi-Res 24-bit preferred, CD 16-bit/44.1 kHz lossless fallback)"
             ),
             "note": (
-                "FLAC is lossless relative to the decoded source, so there is no "
-                "second-generation lossy encode, but the underlying YouTube Music stream "
-                "is itself lossy. Higher-bitrate YouTube Premium audio (Opus ~981 kbps) "
-                "and Spotify Premium 256 kbps AAC streams require authenticated account "
-                "cookies, which were not available."
+                "No lossy source or lossy transcode is involved. Each file keeps the "
+                "native bit depth and sample rate of the Tidal stream Nereus returned "
+                "(Hi-Res 24-bit when available, otherwise CD lossless 16-bit/44.1 kHz)."
             ),
         }
+    if fmt == "flac":
+        audio_source_desc = (
+            "Flacora extensions (Odesli + Nereus): true lossless Tidal FLAC at the "
+            "highest available quality, and Tidal source URL (embedded in comment tag)"
+        )
+        source_url_label = "Tidal source URL"
+        downloaded_from_label = "Tidal via Flacora"
+    else:
+        audio_source_desc = (
+            "YouTube Music (via spotdl/yt-dlp): audio stream and YouTube source URL "
+            "(embedded in comment tag)"
+        )
+        source_url_label = "YouTube source URL"
+        downloaded_from_label = "YouTube Music"
     if kind == "playlist":
         metadata_sources = [
             "Spotify partner GraphQL API (public web-player token): playlist/track metadata, album, cover, track/disc numbers, dates, durations, explicit flags, added_at/by, playcount, audio attributes",
             "Deezer public API: ISRC, label, genres, album totals, 1000px cover artwork",
             "iTunes Search API: genre, high-resolution cover artwork where a match was available",
-            "YouTube Music (via spotdl/yt-dlp): audio stream and YouTube source URL (embedded in comment tag)",
+            audio_source_desc,
         ]
         collection = {
             "name": meta["name"],
@@ -3622,7 +4387,7 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
             "Spotify partner GraphQL API (public web-player token): album metadata, cover, release date, label, copyright, track/disc numbers, durations, explicit flags, playcount",
             "Deezer public API: ISRC, label, genres, album totals, 1000px cover artwork",
             "iTunes Search API: genre, high-resolution cover artwork where a match was available",
-            "YouTube Music (via spotdl/yt-dlp): audio stream and YouTube source URL (embedded in comment tag)",
+            audio_source_desc,
         ]
         collection = {
             "name": meta["name"],
@@ -3654,7 +4419,7 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
             "Spotify partner GraphQL API (public web-player token): artist profile, biography, external links, followers/monthly listeners, complete discography and per-release album/track metadata, release dates, labels, copyrights, durations, explicit flags, playcount",
             "Deezer public API: ISRC, label, genres, album totals, 1000px cover artwork",
             "iTunes Search API: genre, high-resolution cover artwork where a match was available",
-            "YouTube Music (via spotdl/yt-dlp): audio stream and YouTube source URL (embedded in comment tag)",
+            audio_source_desc,
         ]
         artist_genres = Counter()
         for e in tracks_out:
@@ -3693,7 +4458,7 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
             "Spotify partner GraphQL API (public web-player token): track metadata, album, cover, track/disc numbers, release date, duration, explicit flag, playcount",
             "Deezer public API: ISRC, label, genres, album totals, 1000px cover artwork",
             "iTunes Search API: genre, high-resolution cover artwork where a match was available",
-            "YouTube Music (via spotdl/yt-dlp): audio stream and YouTube source URL (embedded in comment tag)",
+            audio_source_desc,
         ]
         collection = {
             "name": meta["name"],
@@ -3763,7 +4528,8 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
         "position", "title", "artists", "primary_artist", "album", "album_artist",
         "album_type", "release_date", "year", "track_number", "tracks_count",
         "disc_number", "disc_count", "duration_sec", "explicit", "isrc", "label",
-        "genres", "spotify_id", "spotify_url", "youtube_url", "added_at", "added_by",
+        "genres", "spotify_id", "spotify_url", "source_url", "tidal_url",
+        "youtube_url", "added_at", "added_by",
         "playcount", "bpm_spotify", "key_spotify", "camelot_spotify", "artwork_source",
         "artwork_url", "filename", "file_duration_sec", "sample_rate_hz",
         "bits_per_sample", "channels", "file_bitrate_kbps", "file_size_bytes",
@@ -3797,6 +4563,8 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
                 "genres": "; ".join(e.get("genres") or []),
                 "spotify_id": e.get("spotify_id") or "",
                 "spotify_url": e.get("spotify_url") or "",
+                "source_url": fl.get("source_url") or "",
+                "tidal_url": fl.get("tidal_url") or "",
                 "youtube_url": fl.get("youtube_url") or "",
                 "added_at": e.get("added_at") or "",
                 "added_by": e.get("added_by") or "",
@@ -3878,17 +4646,16 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
         audio_section = f"""## Audio format & quality
 
 - Files are **Ogg Opus** (lossy, {ch_desc}); decoded sample rate: {sr_desc}.
-- Audio source: **YouTube Music**, best available stream without a Premium account — Opus VBR (~130–160 kbps stereo) — stream-copied into Ogg Opus without re-encoding.
+- Audio source: **YouTube Music** (legacy spotdl/yt-dlp path), best available stream without a Premium account — Opus VBR (~130–160 kbps stereo) — stream-copied into Ogg Opus without re-encoding.
 - Opus stores the source stream directly, so there is no second-generation lossy encode and files are ~6–7× smaller than FLAC. The underlying YouTube Music stream itself remains lossy (~130–160 kbps).
 - Higher-quality authenticated streams — YouTube Premium Opus (~981 kbps) or Spotify Premium 256 kbps AAC — require account cookies, which were not available.
 """
     else:
         audio_section = f"""## Audio format & quality
 
-- Files are **FLAC** ({bd_desc}, {ch_desc}); source sample rates: {sr_desc}.
-- Audio source: **YouTube Music**, best available stream without a Premium account — Opus VBR (~130–160 kbps stereo) — decoded and encoded to FLAC.
-- FLAC preserves the decoded source losslessly, so there is no second-generation lossy encode, but the underlying YouTube Music stream is itself lossy (~130–160 kbps), so this is not a lossless master.
-- Higher-quality authenticated streams — YouTube Premium Opus (~981 kbps) or Spotify Premium 256 kbps AAC — require account cookies, which were not available.
+- Files are **FLAC** ({bd_desc}, {ch_desc}); sample rates: {sr_desc}.
+- Audio source: **Tidal** true lossless FLAC downloaded via Flacora — Odesli resolves each Spotify track to its Tidal track URL, then Nereus downloads the highest available quality (Hi-Res 24-bit preferred, CD lossless 16-bit/44.1 kHz fallback).
+- No lossy source or lossy transcode is involved; each file keeps the native bit depth and sample rate of the Tidal stream returned by Nereus.
 """
     if kind == "playlist":
         spotify_extra = ", added_at/by, playcount, BPM/key/Camelot"
@@ -3905,7 +4672,7 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
 - **Deezer API**: ISRC, record label (`encodedby` tag), genre, album track totals, artwork.
 - **iTunes Search API**: genre and high-resolution artwork where matched.
 - Per-track embedded cover art: {total_art} track{'s' if total_art != 1 else ''} — {cov_desc}.
-- Embedded Vorbis tags per {fmt_label} file: `title`, `artist` (all artists), `albumartist`, `album`, `date`, `genre`, `tracknumber`, `tracktotal`, `discnumber`, `disctotal`, `isrc`, `encodedby` (label), `woas` (Spotify track URL), `comment` (YouTube Music source URL), plus embedded JPEG cover art.
+- Embedded Vorbis tags per {fmt_label} file: `title`, `artist` (all artists), `albumartist`, `album`, `date`, `genre`, `tracknumber`, `tracktotal`, `discnumber`, `disctotal`, `isrc`, `encodedby` (label), `woas` (Spotify track URL), `comment` ({source_url_label}), plus embedded JPEG cover art.
 - Exact per-file details (SHA-256, MD5, audio MD5, durations, sample rate, cover dimensions, source URLs) are in `{stem}.json`.
 """
 
@@ -3940,7 +4707,7 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
                         if e.get("playability_reason")
                         else ""
                     )
-                    + ", but was found and downloaded from YouTube Music."
+                    + f", but was found and downloaded from {downloaded_from_label}."
                 )
         notes.append(
             "- Duplicate track titles, if any, remain unique because of the playlist-position filename prefix."
@@ -3971,7 +4738,7 @@ Saved from Spotify playlist **{meta['name']}** (owner: {meta.get('owner')}).
 | --- | --- |
 | `NNN - Artist - Title.{fmt}` | {saved_count} {fmt_label} tracks. `NNN` is the 1-based playlist position, zero-padded to {digits} digits (matches Spotify order{gap_note}). |
 | `cover.jpg` | Official Spotify playlist cover ({cover_w}×{cover_h}; highest resolution served by Spotify for this playlist). |
-| `playlist.json` | Full structured metadata: playlist + every track (Spotify, Deezer and iTunes enrichment, embedded tags, file hashes, YouTube source URL, cover details). |
+| `playlist.json` | Full structured metadata: playlist + every track (Spotify, Deezer and iTunes enrichment, embedded tags, file hashes, {source_url_label}, cover details). |
 | `playlist.csv` | Flat spreadsheet version of the track metadata (one row per playlist item). |
 | `playlist.m3u8` | Extended M3U playlist referencing the {fmt_label} files in order. |
 | `README.md` | This file. |
@@ -3999,7 +4766,7 @@ Saved from Spotify playlist **{meta['name']}** (owner: {meta.get('owner')}).
                         if e.get("playability_reason")
                         else ""
                     )
-                    + ", but was found and downloaded from YouTube Music."
+                    + f", but was found and downloaded from {downloaded_from_label}."
                 )
         if not skipped_items:
             notes.append("- No album tracks were skipped.")
@@ -4037,7 +4804,7 @@ Saved from Spotify album **{album_title}** by {album_credit}.
 | --- | --- |
 | `NN - Artist - Title.{fmt}` | {saved_count} {fmt_label} tracks. `NN` is the 1-based album position, zero-padded to {digits} digits (matches Spotify disc/track order). |
 | `cover.jpg` | {cover_line} |
-| `album.json` | Full structured metadata: album + every track (Spotify, Deezer and iTunes enrichment, embedded tags, file hashes, YouTube source URL, cover details). |
+| `album.json` | Full structured metadata: album + every track (Spotify, Deezer and iTunes enrichment, embedded tags, file hashes, {source_url_label}, cover details). |
 | `album.csv` | Flat spreadsheet version of the track metadata (one row per album track). |
 | `album.m3u8` | Extended M3U playlist referencing the {fmt_label} files in order. |
 | `README.md` | This file. |
@@ -4070,7 +4837,7 @@ Saved from Spotify album **{album_title}** by {album_credit}.
                         if e.get("playability_reason")
                         else ""
                     )
-                    + ", but was found and downloaded from YouTube Music."
+                    + f", but was found and downloaded from {downloaded_from_label}."
                 )
         if not skipped_items and not rel_errors:
             notes.append("- No artist tracks were skipped.")
@@ -4156,7 +4923,7 @@ Saved from Spotify artist **{meta['name']}**.
 | --- | --- |
 | `NNN - Artist - Title.{fmt}` | {saved_count} {fmt_label} tracks. `NNN` is the 1-based position in chronological discography order (oldest release first, then disc/track order), zero-padded to {digits} digits. |
 | `cover.jpg` | {cover_line} |
-| `artist.json` | Full structured metadata: artist profile, biography, external links and discography release list, plus every track (Spotify, Deezer and iTunes enrichment, embedded tags, file hashes, YouTube source URL, cover details). |
+| `artist.json` | Full structured metadata: artist profile, biography, external links and discography release list, plus every track (Spotify, Deezer and iTunes enrichment, embedded tags, file hashes, {source_url_label}, cover details). |
 | `artist.csv` | Flat spreadsheet version of the track metadata (one row per artist discography track). |
 | `artist.m3u8` | Extended M3U playlist referencing the {fmt_label} files in discography order. |
 | `README.md` | This file. |
@@ -4199,7 +4966,7 @@ Saved from Spotify track **{t0.get('title')}** by {artists_txt} (album: *{t0.get
 | --- | --- |
 | `{art_file}` | The track as {fmt_label}. |
 | `cover.jpg` | {cover_line} |
-| `track.json` | Full structured metadata: Spotify, Deezer and iTunes enrichment, embedded tags, file hashes, YouTube source URL, cover details. |
+| `track.json` | Full structured metadata: Spotify, Deezer and iTunes enrichment, embedded tags, file hashes, {source_url_label}, cover details. |
 | `track.csv` | Flat spreadsheet version of the track metadata. |
 | `track.m3u8` | Extended M3U playlist referencing the {fmt_label} file. |
 | `README.md` | This file. |
@@ -4289,7 +5056,7 @@ def format_hms(seconds: float) -> str:
     return f"{h}:{m:02d}:{sec:02d}"
 
 
-def estimate_download(tracks, fmt: str = "opus"):
+def estimate_download(tracks, fmt: str = "flac"):
     """Estimate missing download size from track durations (approx.)."""
     total_sec = 0.0
     for t in tracks:
@@ -4350,7 +5117,7 @@ def process_url(url: str, dest_root: Path, args):
             fmt = requested_fmt
         else:
             md_dest = choose_dest(dest_root, meta["name"], kind, sid)
-            fmt = detect_archive_format(md_dest) or "opus"
+            fmt = detect_archive_format(md_dest) or "flac"
         meta["audio_format"] = fmt
         fmt_label = FORMAT_LABEL[fmt]
         est_tracks = [t for t in meta["tracks"] if not t.get("skip")]
@@ -4365,20 +5132,21 @@ def process_url(url: str, dest_root: Path, args):
 
     dest = choose_dest(dest_root, meta["name"], kind, sid)
     existing_fmt = detect_archive_format(dest)
-    fmt = requested_fmt or existing_fmt or "opus"
+    fmt = requested_fmt or "flac"
     meta["audio_format"] = fmt
     fmt_label = FORMAT_LABEL[fmt]
-    if existing_fmt and not requested_fmt:
+    if existing_fmt == fmt and not requested_fmt:
         print(f"  Audio format: {fmt_label} (existing archive format)", flush=True)
     else:
         print(f"  Audio format: {fmt_label}", flush=True)
-        if existing_fmt and requested_fmt and existing_fmt != requested_fmt:
-            print(
-                f"  WARNING: this archive already contains {FORMAT_LABEL[existing_fmt]} files; "
-                f"only {fmt_label} files will be managed/exported, leaving the existing "
-                f"{FORMAT_LABEL[existing_fmt]} files untouched.",
-                flush=True,
-            )
+    if existing_fmt and existing_fmt != fmt:
+        print(
+            f"  WARNING: this archive already contains {FORMAT_LABEL[existing_fmt]} files; "
+            f"only {fmt_label} files will be managed/exported, leaving the existing "
+            f"{FORMAT_LABEL[existing_fmt]} files untouched "
+            f"(use --format {existing_fmt} to resume them).",
+            flush=True,
+        )
     missing_preview = get_missing(meta, dest, fmt)
     est_sec, est_bytes = estimate_download(missing_preview, fmt)
     if missing_preview:
@@ -4464,8 +5232,8 @@ def build_arg_parser():
     ap = argparse.ArgumentParser(
         prog="spotify-save",
         description=(
-            "Save Spotify playlists, albums, artists or single tracks as Opus or FLAC archives "
-            "with full metadata and cover art."
+            "Save Spotify playlists, albums, artists or single tracks as tagged FLAC "
+            "(default, Tidal via Flacora) or Opus archives with full metadata and cover art."
         ),
         epilog=(
             "Existing files are skipped, so re-running a URL resumes an interrupted job. "
@@ -4503,8 +5271,9 @@ def build_arg_parser():
         default=None,
         metavar="FMT",
         help=(
-            "Audio format: opus (default) or flac. Existing archives keep their "
-            "current format on resume unless --format is given explicitly"
+            "Audio format: flac (default; Flacora/Tidal true FLAC) or opus "
+            "(legacy spotdl/yt-dlp YouTube Music). Existing files of the "
+            "selected format are skipped on resume"
         ),
     )
     ap.add_argument(
@@ -4540,16 +5309,29 @@ def build_arg_parser():
         "-v",
         "--verbose",
         action="store_true",
-        help="Stream full spotdl download output",
+        help="Stream full Flacora or spotdl download output",
     )
     ap.add_argument(
         "--server", action="store_true",
-        help="Start a LAN web page to save Spotify links submitted from another device",
+        help="Start a LAN web page to save Spotify links from another device (FLAC/Opus selectable)",
     )
     ap.add_argument("--host", default=None, help="Server bind address (default: 0.0.0.0 with --server)")
     ap.add_argument("--port", type=int, default=8765, help="Server port (default: 8765)")
     ap.add_argument("--version", action="version", version=f"spotify-save {VERSION}")
     return ap
+
+
+class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(
+            exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+        ):
+            return
+        super().handle_error(request, client_address)
 
 
 def main():
@@ -4564,7 +5346,7 @@ def main():
         ap.error("--threads must be >= 1")
     for tool in ("ffmpeg", "ffprobe"):
         if not shutil.which(tool):
-            print(f"spotify-save: warning: `{tool}` was not found on PATH; spotdl/yt-dlp may fail.", file=sys.stderr)
+            print(f"spotify-save: warning: `{tool}` was not found on PATH; downloads may fail.", file=sys.stderr)
     configure_data_dir(Path(args.data_dir))
     SKIP_ITUNES = bool(
         args.skip_itunes or os.environ.get("SPOTIFY_SAVE_SKIP_ITUNES") == "1"
@@ -4580,6 +5362,55 @@ def main():
 
     if args.server:
         host = args.host or "0.0.0.0"
+        server_default_fmt = args.format or "flac"
+        server_css = (
+            "body{font:17px system-ui;max-width:560px;margin:12vh auto;padding:24px;color:#17221b}"
+            "input,select,button{box-sizing:border-box;width:100%;padding:14px;margin:8px 0;font:inherit;border-radius:10px}"
+            "input,select{border:1px solid #aaa;background:#fff;color:inherit}"
+            "button{background:#1db954;color:#fff;border:0;font-weight:700}"
+            "label{display:block;font-weight:700;margin-top:12px;font-size:15px}"
+            ".hint{font-size:14px;color:#555;margin:0 0 10px}"
+            "a.btn{background:#1db954;color:#fff;padding:10px 16px;border-radius:8px;text-decoration:none;display:inline-block;margin-top:8px}"
+        )
+
+        def format_select_html(selected: str) -> str:
+            labels = {
+                "flac": "FLAC · Tidal lossless (highest quality)",
+                "opus": "Opus · YouTube Music (legacy, smaller)",
+            }
+            options = []
+            for value in AUDIO_FORMATS:
+                sel = " selected" if value == selected else ""
+                options.append(
+                    f"<option value='{value}'{sel}>"
+                    f"{html_lib.escape(labels.get(value, value))}</option>"
+                )
+            return (
+                "<label for='format'>Audio format</label>"
+                "<select id='format' name='format'>"
+                + "".join(options)
+                + "</select>"
+                "<p class='hint'>FLAC downloads true lossless Tidal audio via Flacora "
+                "at the highest available quality. Opus uses the legacy YouTube Music "
+                "path and is much smaller.</p>"
+            )
+
+        def save_page_html(selected_fmt: str, extra: str = "") -> str:
+            return (
+                "<!doctype html><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                "<title>Spotify Save</title><style>"
+                + server_css
+                + "</style><h1>Save a Spotify link</h1>"
+                "<p>Paste a Spotify track, playlist, album or artist link. It will be "
+                "saved on the server computer and offered for download.</p>"
+                "<form method='post'>"
+                "<input name='url' type='url' "
+                "placeholder='https://open.spotify.com/track/… or /playlist/…' required>"
+                + format_select_html(selected_fmt)
+                + "<button>Save</button></form>"
+                + extra
+            )
+
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 from urllib.parse import urlparse
@@ -4633,10 +5464,14 @@ def main():
                         return
                     kind = job.get("kind") or "track"
                     audio_name = job.get("file")
-                    if kind == "track" and audio_name:
-                        audio = (dest / audio_name).resolve()
-                        if not str(audio).startswith(str(dest) + os.sep) or not audio.exists():
-                            body = b"<p>File no longer on disk.</p><p><a href='/'>Back</a></p>"
+                    if kind == "track":
+                        audio = (dest / audio_name).resolve() if audio_name else None
+                        if (
+                            audio is None
+                            or not str(audio).startswith(str(dest) + os.sep)
+                            or not audio.exists()
+                        ):
+                            body = b"<p>No audio file was saved.</p><p><a href='/'>Back</a></p>"
                             self.send_response(404)
                             self.send_header("Content-Type", "text/html; charset=utf-8")
                             self.send_header("Content-Length", str(len(body)))
@@ -4645,10 +5480,26 @@ def main():
                             return
                         file_path = audio
                         filename = audio.name
-                        ctype = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+                        if filename.lower().endswith(".flac"):
+                            ctype = "audio/flac"
+                        else:
+                            ctype = mimetypes.guess_type(filename)[0] or "application/octet-stream"
                     else:
                         if not dest.is_dir():
                             body = b"<p>Saved folder no longer on disk.</p><p><a href='/'>Back</a></p>"
+                            self.send_response(404)
+                            self.send_header("Content-Type", "text/html; charset=utf-8")
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+                            return
+                        audio_files = [
+                            p
+                            for p in dest.rglob("*")
+                            if p.is_file() and p.suffix.lower() in (".flac", ".opus")
+                        ]
+                        if not audio_files:
+                            body = b"<p>No audio files were saved.</p><p><a href='/'>Back</a></p>"
                             self.send_response(404)
                             self.send_header("Content-Type", "text/html; charset=utf-8")
                             self.send_header("Content-Length", str(len(body)))
@@ -4685,10 +5536,7 @@ def main():
                                 break
                             self.wfile.write(chunk)
                     return
-                page = """<!doctype html><meta name='viewport' content='width=device-width,initial-scale=1'>
-<title>Spotify Save</title><style>body{font:17px system-ui;max-width:560px;margin:12vh auto;padding:24px;color:#17221b}input,button{box-sizing:border-box;width:100%;padding:14px;margin:8px 0;font:inherit;border-radius:10px}input{border:1px solid #aaa}button{background:#1db954;color:#fff;border:0;font-weight:700}</style>
-<h1>Save a Spotify link</h1><p>Paste a Spotify track, playlist or album link. It will be saved on the server computer and offered for download.</p>
-<form method='post'><input name='url' type='url' placeholder='https://open.spotify.com/track/… or /playlist/…' required><button>Save</button></form>"""
+                page = save_page_html(server_default_fmt)
                 body = page.encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -4699,11 +5547,18 @@ def main():
             def do_POST(self):
                 from urllib.parse import parse_qs
                 length = min(int(self.headers.get("Content-Length", "0")), 8192)
-                url = parse_qs(self.rfile.read(length).decode("utf-8", "replace")).get("url", [""])[0].strip()
+                form = parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
+                url = form.get("url", [""])[0].strip()
+                fmt = form.get("format", [server_default_fmt])[0].strip().lower()
+                if fmt not in AUDIO_FORMATS:
+                    fmt = server_default_fmt
                 try:
                     parse_spotify_ref(url)
                 except Exception as exc:
-                    body = ("<p>" + html_lib.escape(str(exc)) + "</p><p><a href='/'>Back</a></p>").encode()
+                    body = save_page_html(
+                        fmt,
+                        "<p style='color:#b00'>" + html_lib.escape(str(exc)) + "</p>",
+                    ).encode()
                     self.send_response(400)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Content-Length", str(len(body)))
@@ -4711,13 +5566,23 @@ def main():
                     self.wfile.write(body)
                     return
                 job_id = hashlib.sha256((url + str(time.time())).encode()).hexdigest()[:24]
+                job_args = argparse.Namespace(**vars(args))
+                job_args.format = fmt
                 with SAVE_JOBS_LOCK:
-                    SAVE_JOBS[job_id] = {"status": "queued"}
+                    SAVE_JOBS[job_id] = {"status": "queued", "format": fmt}
 
-                def save(job_id=job_id, url=url):
+                def save(job_id=job_id, url=url, fmt=fmt, job_args=job_args):
                     try:
-                        print(f"[server] Saving {url}", flush=True)
-                        process_url(url, dest_root, args)
+                        print(
+                            f"[server] Saving {url} as {FORMAT_LABEL[fmt]}",
+                            flush=True,
+                        )
+                        ok = process_url(url, dest_root, job_args)
+                        if not ok:
+                            raise RuntimeError(
+                                "download failed — no complete audio was saved "
+                                "(see the server terminal for details)"
+                            )
                         kind, sid = parse_spotify_ref(url)
                         workdir = DATA_DIR / "work" / kind / sid
                         name = None
@@ -4730,14 +5595,17 @@ def main():
                             dest = choose_dest(dest_root, name, kind, sid)
                         audio = None
                         if dest and kind == "track":
-                            for fmt in ("opus", "flac"):
-                                files = sorted(dest.glob(f"*.{fmt}"))
-                                if files:
-                                    audio = files[0]
-                                    break
+                            files = sorted(dest.glob(f"*.{fmt}"))
+                            if files:
+                                audio = files[0]
+                        if kind == "track" and audio is None:
+                            raise RuntimeError(
+                                f"no {FORMAT_LABEL[fmt]} file was saved"
+                            )
                         with SAVE_JOBS_LOCK:
                             SAVE_JOBS[job_id] = {
                                 "status": "done",
+                                "format": fmt,
                                 "kind": kind,
                                 "sid": sid,
                                 "dest": str(dest) if dest else None,
@@ -4746,26 +5614,25 @@ def main():
                     except Exception as exc:
                         print(f"[server] ERROR: {exc}", file=sys.stderr, flush=True)
                         with SAVE_JOBS_LOCK:
-                            SAVE_JOBS[job_id] = {"status": "error", "error": str(exc)}
+                            SAVE_JOBS[job_id] = {
+                                "status": "error",
+                                "format": fmt,
+                                "error": str(exc),
+                            }
                 threading.Thread(target=save, daemon=True).start()
                 esc = html_lib.escape
-                page = (
-                    "<!doctype html><meta name='viewport' content='width=device-width,initial-scale=1'>"
-                    "<title>Spotify Save</title><style>body{font:17px system-ui;max-width:560px;margin:12vh auto;padding:24px;color:#17221b}"
-                    "input,button{box-sizing:border-box;width:100%;padding:14px;margin:8px 0;font:inherit;border-radius:10px}"
-                    "input{border:1px solid #aaa}button{background:#1db954;color:#fff;border:0;font-weight:700}"
-                    "a.btn{background:#1db954;color:#fff;padding:10px 16px;border-radius:8px;text-decoration:none;display:inline-block;margin-top:8px}</style>"
-                    "<h1>Save a Spotify link</h1><p>Paste a Spotify track, playlist or album link. It will be saved on the server computer and offered for download.</p>"
-                    "<form method='post'><input name='url' type='url' placeholder='https://open.spotify.com/track/… or /playlist/…' required><button>Save</button></form>"
+                page = save_page_html(
+                    fmt,
                     "<div id='r'></div>"
                     "<script>const id='" + esc(job_id) + "';"
                     "async function poll(){try{const r=await fetch('/status/'+id);const j=await r.json();"
                     "const box=document.getElementById('r');"
+                    "const fmt=j.format==='opus'?'Opus':'FLAC';"
                     "if(j.status==='done'){const label=j.kind==='track'?'Download file':'Download ZIP';"
-                    "box.innerHTML='<p style=color:#1a7a1a>Saved on the server computer.</p>'"
+                    "box.innerHTML='<p style=color:#1a7a1a>Saved on the server computer as '+fmt+'.</p>'"
                     "+'<p><a href=/file/'+id+' class=btn>'+label+'</a></p><p><a href=/>Save another</a></p>';"
                     "}else if(j.status==='error'){box.innerHTML='<p style=color:#b00>Save failed: '+String(j.error||'')+'</p><p><a href=/>Save another</a></p>';"
-                    "}else{box.innerHTML='<p>Saving… please wait.</p>';setTimeout(poll,1500);}}catch(e){setTimeout(poll,1500);}}poll();</script>"
+                    "}else{box.innerHTML='<p>Saving as '+fmt+'… please wait.</p>';setTimeout(poll,1500);}}catch(e){setTimeout(poll,1500);}}poll();</script>"
                 ).encode()
                 self.send_response(202)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -4776,8 +5643,13 @@ def main():
             def log_message(self, fmt, *values):
                 print("[server] " + fmt % values, flush=True)
 
-        server = ThreadingHTTPServer((host, args.port), Handler)
+        server = _QuietThreadingHTTPServer((host, args.port), Handler)
         print(f"Spotify Save server listening on http://{host}:{args.port}", flush=True)
+        print(
+            f"Default audio format: {FORMAT_LABEL[server_default_fmt]} — "
+            "each link can choose FLAC or Opus in the web page.",
+            flush=True,
+        )
         print("Server saves go to /tmp; download confirmation is disabled.", flush=True)
         if host in ("0.0.0.0", ""):
             # A UDP connect only selects a local route; it sends no packet.
