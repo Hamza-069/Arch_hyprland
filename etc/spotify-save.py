@@ -12,6 +12,8 @@ Pipeline:
   available quality) -> tagged FLAC with embedded cover -> cover.jpg,
   playlist/album/artist/track JSON + CSV + M3U8, README.md.
   --format opus keeps the legacy spotdl/yt-dlp YouTube Music path.
+  When FLAC (Tidal) fails after retries, remaining tracks fall back to
+  YouTube Music via spotdl (re-encoded FLAC).
 
 Usage:
   spotify-save [options] URL [URL ...]
@@ -45,7 +47,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-VERSION = "1.4.0"
+VERSION = "1.4.1-ytm-fallback"
 
 HELP_TEXT = """spotify-save — save Spotify playlists, albums, artists and songs as tagged true-FLAC/Opus archives
 
@@ -3410,6 +3412,7 @@ def _flacora_download_batch(
 
 def _download_all_flacora(
     meta: dict,
+    songs: list,
     dest: Path,
     workdir: Path,
     threads: int,
@@ -3428,6 +3431,7 @@ def _download_all_flacora(
     by_pos = {
         int(t["position"]): t for t in meta.get("tracks", []) if not t.get("skip")
     }
+    by_song = {int(s["list_position"]): s for s in songs}
     missing = get_missing(meta, dest, "flac")
 
     if missing:
@@ -3475,8 +3479,103 @@ def _download_all_flacora(
             else:
                 no_progress = 0
             if no_progress >= 2 and idx >= 2:
-                print("  Retry passes are not making progress; stopping retries.", flush=True)
+                print("  Retry passes are not making progress; stopping Tidal retries.", flush=True)
                 break
+
+    # ------------------------------------------------------------------
+    # Fallback: tracks that Tidal/Flacora could not deliver -> YouTube Music
+    # via spotdl (re-encoded FLAC so the archive stays uniform).
+    # ------------------------------------------------------------------
+    missing = get_missing(meta, dest, "flac")
+    if missing and retries:
+        single = meta.get("kind") == "track"
+        print(
+            f"  Falling back to YouTube Music for {len(missing)} remaining track(s) ...",
+            flush=True,
+        )
+        sub = [by_song[int(t["position"])] for t in missing if int(t["position"]) in by_song]
+        if sub:
+            rc, log_file = run_spotdl(
+                sub,
+                dest,
+                workdir,
+                "fallback_ytm",
+                max(1, min(2, threads)),
+                verbose,
+                single_archive=single,
+                fmt="flac",
+            )
+            if log_file:
+                print(f"  fallback pass log: {log_file}", flush=True)
+            missing = _progress(meta, dest, "YouTube Music fallback", "flac")
+
+        # Direct YTM matching for anything still missing (same logic as Opus path)
+        missing = get_missing(meta, dest, "flac")
+        if missing:
+            print(
+                f"  Direct YouTube Music matching for {len(missing)} remaining track(s) ...",
+                flush=True,
+            )
+            try:
+                yt = YTMusic()
+            except Exception as e:
+                print(
+                    f"  WARN: could not initialize YTMusic ({e}); skipping direct matching",
+                    flush=True,
+                )
+                yt = None
+            if yt is not None:
+                for t in missing:
+                    pos = int(t["position"])
+                    if pos not in by_song:
+                        continue
+                    song = dict(by_song[pos])
+                    print(
+                        f"    pos {pos}: resolving {t['title']} — {t['primary_artist']} "
+                        f"({t.get('duration_sec')}s) ...",
+                        flush=True,
+                    )
+                    chosen = None
+                    for attempt in range(3):
+                        chosen = resolve_video(yt, t)
+                        if chosen:
+                            break
+                        time.sleep(2)
+                    if not chosen:
+                        print(
+                            f"    pos {pos}: NO MATCH on YouTube Music",
+                            flush=True,
+                        )
+                        continue
+                    print(
+                        f"    pos {pos}: chosen {chosen['url']} | {chosen['title']} — "
+                        f"{', '.join(chosen['artists'])} | score {chosen['score']}",
+                        flush=True,
+                    )
+                    song["download_url"] = chosen["url"]
+                    ok = False
+                    for attempt in range(1, 6):
+                        rc, log_file = run_spotdl(
+                            [song],
+                            dest,
+                            workdir,
+                            f"fallback_direct_{pos:03d}_{attempt}",
+                            1,
+                            verbose,
+                            single_archive=single,
+                            fmt="flac",
+                        )
+                        if pos in saved_positions(dest, "flac"):
+                            print(f"    pos {pos}: downloaded on attempt {attempt}", flush=True)
+                            ok = True
+                            break
+                        print(
+                            f"    pos {pos}: attempt {attempt} failed (rc={rc}); retrying ...",
+                            flush=True,
+                        )
+                        time.sleep(6 * attempt)
+                    if not ok:
+                        print(f"    pos {pos}: FAILED after 5 attempts", flush=True)
 
     return get_missing(meta, dest, "flac")
 
@@ -3665,7 +3764,9 @@ def download_all(
 ):
     dest.mkdir(parents=True, exist_ok=True)
     if fmt == "flac":
-        return _download_all_flacora(meta, dest, workdir, threads, verbose, retries)
+        return _download_all_flacora(
+            meta, songs, dest, workdir, threads, verbose, retries
+        )
     single = meta.get("kind") == "track"
     by_pos = {int(s["list_position"]): s for s in songs}
     missing = get_missing(meta, dest, fmt)
