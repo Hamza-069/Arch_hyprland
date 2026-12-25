@@ -1,0 +1,1216 @@
+11:celebi.conf589:# ======用户设置自动保存的配置属性======
+# ======下次启动会根据用户设置加载======
+
+# 音量
+volume=yes
+# 视频帧同步模式
+video-sync=yes
+# 自动加载icc配置文件
+icc-profile-auto=yes
+# 色彩调整
+contrast=yes
+# 亮度
+brightness=yes
+# 伽马
+gamma=yes
+# 饱和度
+saturation=yes
+# 色调
+hue=yes
+# 自动适应窗口大小
+autofit=yes
+# 界面消息字体大小
+osd-font-size=yes
+# 界面消息对齐方式
+osd-align-x=yes
+# osd 界面等级
+osd-level=yes
+# 字幕位置
+sub-pos=yes
+# 次字幕位置
+secondary-sub-pos=yes
+# 字幕缩放
+sub-scale=yes15:menu_style.conf4128:# Default style
+# mpvnet style - Screenshot Blue Dark
+
+# ============================================================
+# 字体 (Font)
+# ============================================================
+
+bold=no
+italic=no
+
+# ============================================================
+# 菜单尺寸 (Menu Size)
+# ============================================================
+
+# 保持原尺寸
+menu_item_height=29
+scale=1
+scale_fullscreen=1.2
+menu_font_scale=1
+font_size_ratio=0.54
+arrow_font_ratio=1.48
+
+separator_width=0.7
+separator_height=7
+padding_x=12
+padding_y=10
+
+# 一级菜单 / 子菜单文字缩进
+root_indent_chars=0.7
+child_indent_chars=0.7
+
+# ============================================================
+# 菜单主体 (Menu Body)
+# ============================================================
+
+# 极深暗黑色背景（比纯黑柔和，比灰更稳重）
+background=#141418
+
+# 边框：使用低饱和度的暗紫作为底线，防止边框过于抢眼
+border=#3D264D
+border_width=1
+radius=14
+
+# ============================================================
+# 普通文字 (Normal text)
+# ============================================================
+
+# 柔和的灰白，不刺眼
+text=#D4D6DD
+# 禁用文字：偏暗的灰蓝色
+disabled_text=#5A5D6E
+
+# ============================================================
+# 选中状态 / Hover
+# ============================================================
+
+# 选中背景：深紫罗兰色（呼应截图中的紫色按钮，但暗化以适配背景）
+hover_bg=#3B2B5E
+hover_text=#FFFFFF
+
+# 不单独绘制选中边框
+hover_border=#00000000
+hover_border_width=0
+hover_corner_radius=12
+
+# ============================================================
+# 快捷键 (Shortcut)
+# ============================================================
+
+# 快捷键颜色：稍微偏暗的灰色，比正文弱一点
+shortcut=#8A8D9E
+hover_shortcut=#8A8D9E
+shortcut_gap=7
+
+# 快捷键右侧间距保持原值
+shortcut_right_gap=4
+
+# ============================================================
+# 子菜单箭头 (Submenu Arrow)
+# ============================================================
+
+# 箭头颜色与正文一致
+arrow=#8A8D9E
+arrow_alpha=0
+
+hover_arrow=#8A8D9E
+hover_arrow_alpha=0
+
+arrow_width=34
+
+
+# Hover 背景相对菜单外框的左右/上下留白
+hover_margin_x=8
+hover_margin_y=1
+
+# ============================================================
+# 分隔线 / 勾选 (Separator / Check mark)
+# ============================================================
+
+# 分隔线：低调的深灰紫
+separator=#6F6682
+check=#D4D6DD
+
+# ============================================================
+# 阴影 (Shadow)
+# ============================================================
+
+shadow=#000000
+bg_alpha=60
+shadow_alpha=100
+shadow_blur=4
+
+# 子菜单之间的间距
+submenu_gap=4
+screen_margin=11
+
+# ============================================================
+# 菜单宽度 (Menu Width)
+# ============================================================
+
+min_width=260
+max_width=1000
+max_visible_rows=0
+
+# 鼠标经过立即展开子菜单
+click_to_show_submenus=no
+
+# 一级菜单不显示内部 input.conf 分隔线
+hide_root_separators=yes
+
+# ============================================================
+# 播放列表 (Playlist)
+# ============================================================
+
+playlist_header_indent_chars=1
+playlist_shortcut_right_gap=4
+
+# ============================================================
+# Modal
+# ============================================================
+
+modal_mask=no
+modal_mask_alpha=255
+modal_z=1800000
+
+# ============================================================
+# 长菜单滚动 (Long Menu Scrolling)
+# ============================================================
+
+scroll_threshold=0.80
+scrollbar_width=5
+scrollbar_gap=0
+scrollbar_right_gap=2
+scrollbar_min_thumb=36
+
+# 滚动条轨道：深灰紫
+scrollbar_track=#1F1D23
+# 滚动条滑块：亮紫色（呼应进度条，作为小面积点缀）
+scrollbar_thumb=#8C33FF
+scrollbar_track_alpha=70
+scrollbar_thumb_alpha=145
+scroll_step=2
+# macOS Retina 字体视觉补偿
+macos_font_scale=111:mpv360.conf691:# enabled=no
+# show_values=yes
+# invert_mouse=no
+# mouse_sensitivity=0.0035
+# invert_keyboard=no
+# step=0.013
+# fisheye_fov_step=0.1745329251
+
+## Initial camera orientation (in radians)
+# yaw=0.0
+# pitch=0.0
+# roll=0.0
+# fov=2.1
+
+# input_projection=0
+# eye=0
+# fisheye_fov=3.1415926535897932
+# sampling=0
+
+## Keybindings
+toggle=
+look-up=Ctrl+up
+look-down=Ctrl+down
+look-left=Ctrl+left
+look-right=Ctrl+right
+roll-left=Ctrl+Shift+left
+roll-right=Ctrl+Shift+right
+fov-increase=Ctrl+Shift+down
+fov-decrease=Ctrl+Shift+up
+cycle-projection=
+fisheye-fov-increase=Ctrl+f
+fisheye-fov-decrease=Ctrl+Shift+f
+switch-eye=
+cycle-sampling=
+toggle-mouse-look=Ctrl+MBTN_LEFT
+reset-view=Alt+g
+show-help=Alt+h
+14:sub_assrt.conf218:# API token, 可以在 https://assrt.net 上注册账号后在个人界面获取，填写后把 api_token 前面的#号删除掉才起作用
+# api_token=
+# 设置是否使用https
+use_https=no
+# 代理设置
+# proxy=""14:thumbfast.conf912:# Socket path (leave empty for auto)
+socket=
+
+# Thumbnail path (leave empty for auto)
+thumbnail=
+
+# Maximum thumbnail generation size in pixels (scaled down to fit)
+# Values are scaled when hidpi is enabled
+max_height=160
+max_width=160
+
+# Scale factor for thumbnail display size (requires mpv 0.38+)
+# Note that this is lower quality than increasing max_height and max_width
+scale_factor=1
+
+# Apply tone-mapping, no to disable
+tone_mapping=auto
+
+# Overlay id
+overlay_id=42
+
+# Spawn thumbnailer on file load for faster initial thumbnails
+spawn_first=no
+
+# Close thumbnailer process after an inactivity period in seconds, 0 to disable
+quit_after_inactivity=0
+
+# Enable on network playback
+network=yes
+
+# Enable on audio playback
+audio=no
+
+# Enable hardware decoding
+hwdec=yes
+
+# Windows only: use native Windows API to write to pipe (requires LuaJIT)
+direct_io=no
+
+# Custom path to the mpv executable
+mpv_path=mpv
+12:modernz.conf15504:# Language and display
+
+# set language (for available options, see: https\://github.com/Samillion/ModernZ/blob/main/docs/TRANSLATIONS.md)
+
+language=zh
+
+# set layout: default, compact, mini, seekbar
+
+layout=default
+
+# set icon theme. accepts fluent or material
+
+icon_theme=fluent
+
+# set icon style. accepts mixed, filled, outline
+
+icon_style=mixed
+
+# font for the OSC (default: mpv-osd-symbols or the one set in mpv.conf)
+
+font=mpv-osd-symbols
+
+
+
+# show mpv logo when idle
+
+idlescreen=no
+
+# show OSC window top bar: "auto", "yes", or "no" (borderless/fullscreen)
+
+window_top_bar=auto
+
+# show OSC when windowed
+
+showwindowed=yes
+
+# show OSC when fullscreen
+
+showfullscreen=yes
+
+# show OSC when a select menu is open
+
+showonselect=no
+
+# show OSC when paused
+
+showonpause=no
+
+# keep OSC visible while paused: no, bottombar, both
+
+keeponpause=no
+
+# disable Santa hat in December
+
+greenandgrumpy=no
+
+
+
+# OSC behaviour and scaling
+
+# time (in ms) before OSC hides if no mouse movement
+
+hidetimeout=1500
+
+# keep OSC visible while cursor hovers over bottom or top bar
+
+keep_with_cursor=yes
+
+# fade-out duration (in ms), set to 0 for no fade
+
+fadeduration=200
+
+# whether to enable fade-in effect
+
+fadein=yes
+
+# minimum mouse movement (in pixels) required to show OSC
+
+minmousemove=0
+
+# controls how much of the window ignores mouse movement for showing the osc
+
+# 0.0 always shows on movement, 1.0 only shows when directly hovered
+
+deadzonesize=1.0
+
+# hide behavior when cursor enters deadzone or leaves window: instant or timeout
+
+deadzone_hide=instant
+
+# show OSC when seeking
+
+osc_on_seek=no
+
+# show OSC/window controls on start of every file (no, bottom, top, both)
+
+osc_on_start=both
+
+# pause video while seeking with mouse move (on button hold)
+
+mouse_seek_pause=yes
+
+# force show seekbar tooltip on mouse drag, even if not hovering seekbar
+
+force_seek_tooltip=no
+
+
+
+# scale osc with the video
+
+vidscale=auto
+
+# osc scale factor when windowed
+
+scalewindowed=1.0
+
+# osc scale factor when fullscreen
+
+scalefullscreen=1.0
+
+
+
+# Elements display
+
+# show title in the OSC
+
+show_title=yes
+
+# title: "${media-title}" or "${filename}"
+
+title=${media-title}
+
+# font size of the title text
+
+title_font_size=24
+
+# truncate title with ellipsis if it overflows
+
+truncate_title=no
+
+# chapter title font size
+
+chapter_title_font_size=16
+
+# show cached time information
+
+cache_info=no
+
+# show cache speed per second
+
+cache_info_speed=no
+
+# font size of the cache information
+
+cache_info_font_size=12
+
+
+
+# show chapter title
+
+show_chapter_title=yes
+
+# show chapter above title
+
+chapter_above_title=no
+
+# format for chapter display on seekbar hover (set to "no" to disable)
+
+chapter_fmt=%s
+
+
+
+# show current time instead of remaining time
+
+timecurrent=yes
+
+# show timecodes with milliseconds
+
+timems=no
+
+# use the Unicode minus sign in remaining time
+
+unicodeminus=no
+
+# "dynamic" or "fixed". dynamic shows MM:SS when possible, fixed always shows HH:MM:SS
+
+time_format=dynamic
+
+# font size of the time display
+
+time_font_size=16
+
+# tooltips font size
+
+tooltip_font_size=14
+
+# speed button font size
+
+speed_font_size=16
+
+
+
+# Title bar settings
+
+# show window title in borderless/fullscreen mode
+
+show_window_title=no
+
+# window title font size
+
+window_title_font_size=26
+
+# show window controls (close, minimize, maximize) in borderless/fullscreen
+
+window_controls=yes
+
+# show window controls (top bar) and bottom bar independently on hover
+
+windowcontrols_independent=yes
+
+
+
+# Subtitle and OSD display settings
+
+# IMPORTANT: It is recommended to add the following
+
+# in your mpv.conf, to circumvent subtitle or OSD
+
+# bad positioning when watch later options are used
+
+# watch-later-options-remove=sub-pos
+
+# watch-later-options-remove=osd-margin-y
+
+
+
+# raise subtitles above the OSC when shown
+
+sub_margins=yes
+
+# adjust OSD to not overlap with OSC
+
+osd_margins=no
+
+# update margins dynamically with OSC visibility
+
+dynamic_margins=yes
+
+
+
+# Buttons display and functionality
+
+# show the subtitles menu button
+
+subtitles_button=yes
+
+# show the audio tracks menu button
+
+audio_tracks_button=yes
+
+# show the jump backward and forward buttons
+
+jump_buttons=yes
+
+# change the jump amount in seconds
+
+jump_amount=10
+
+# change the jump amount in seconds on right click
+
+jump_more_amount=60
+
+# show different icon when jump_amount is set to 5, 10, or 30
+
+jump_icon_number=yes
+
+# seek mode for jump buttons: "relative" or "exact"
+
+jump_mode=relative
+
+# enable continuous jumping when holding down seek buttons
+
+jump_softrepeat=yes
+
+# show the chapter skip backward and forward buttons
+
+chapter_skip_buttons=no
+
+# show next/previous playlist track buttons
+
+track_nextprev_buttons=yes
+
+
+
+# show mute button and volume slider
+
+volume_control=yes
+
+# volume scale type: "linear" or "logarithmic"
+
+volume_control_type=linear
+
+# unmute audio when adjusting volume slider with left click
+
+volumebar_unmute_on_click=no
+
+# show playlist button
+
+playlist_button=yes
+
+# hide playlist button when no playlist exists
+
+hide_empty_playlist_button=no
+
+# gray out the playlist button when no playlist exists
+
+gray_empty_playlist_button=no
+
+
+
+# show fullscreen toggle button
+
+fullscreen_button=yes
+
+# show info button
+
+info_button=yes
+
+# show window on top button
+
+ontop_button=yes
+
+# move ontop button to top bar when ontop is active
+
+ontop_in_topbar=no
+
+# show screenshot button
+
+screenshot_button=no
+
+
+
+# show download button on web videos (requires yt-dlp and ffmpeg)
+
+download_button=yes
+
+# default download directory for videos (https\://mpv.io/manual/master/#paths)
+
+download_path=~~desktop/mpv
+
+
+
+# show file loop button
+
+loop_button=no
+
+# show shuffle button
+
+shuffle_button=no
+
+# show speed control button
+
+speed_button=yes
+
+
+
+# force buttons to always be active. can add: playlist_prev,playlist_next
+
+buttons_always_active=none
+
+
+
+# icon size for the play/pause button
+
+playpause_size=28
+
+# icon size for the middle buttons
+
+midbuttons_size=24
+
+# icon size for the side buttons
+
+sidebuttons_size=24
+
+
+
+# show zoom controls in image viewer mode
+
+zoom_control=yes
+
+# maximum zoom in value
+
+zoom_in_max=4
+
+# minimum zoom out value
+
+zoom_out_min=-1
+
+
+
+# Colors and style
+
+# accent color of the OSC and title bar
+
+osc_color=#000000
+
+# color of the title in borderless/fullscreen mode
+
+window_title_color=#D7DCE2
+
+# color of the window controls (close, minimize, maximize) in borderless/fullscreen mode
+
+window_controls_color=#D7DCE2
+
+# color of close window control on hover
+
+windowcontrols_close_hover=#F45C5B
+
+# color of maximize window controls on hover
+
+windowcontrols_max_hover=#F8BC3A
+
+# color of minimize window controls on hover
+
+windowcontrols_min_hover=#43CB44
+
+# color of the title
+
+title_color=#D7DCE2
+
+# color of the cache information
+
+cache_info_color=#D7DCE2
+
+# color of the cache ranges on the seekbar
+
+seekbar_cache_color=#ED699B
+
+# color of the seekbar progress
+
+seekbarfg_color=#D81B60
+
+# color of the remaining seekbar
+
+seekbarbg_color=#948CD7
+
+# color of the seekbar handle
+
+seek_handle_color=#D81B60
+
+# inner border color drawn inside the seekbar handle (set to disable to disable)
+
+seek_handle_border_color=#FFFFFF
+
+# match volume bar color with seekbar color (ignores side_buttons_color)
+
+volumebar_match_seek_color=no
+
+# color of the timestamps (below seekbar)
+
+time_color=#D7DCE2
+
+# color of the chapter title
+
+chapter_title_color=#D7DCE2
+
+# color of the side buttons (audio, subtitles, playlist, etc.)
+
+side_buttons_color=#D7DCE2
+
+# color of the middle buttons (skip, jump, chapter, etc.)
+
+middle_buttons_color=#D7DCE2
+
+# color of the play/pause button
+
+playpause_color=#FFFFFF
+
+# color of the element when held down (pressed)
+
+held_element_color=#7C3AED
+
+# color of a hovered button when hover_effect includes "color"
+
+hover_effect_color=#7C3AED
+
+# color of the background for thumbnail box
+
+thumbnail_box_color=#101B26
+
+# color of the border outline for thumbnail box
+
+thumbnail_box_outline=#6B678B
+
+# color of chapter nibbles on the seekbar
+
+nibble_color=#7C3AED
+
+# color of the current chapter nibble on the seekbar
+
+nibble_current_color=#FFFFFF
+
+# color of the A/B loop range on the seekbar
+
+ab_loop_color=#0B6FA3
+
+
+
+# strength of the OSC background fade (0 to disable)
+
+osc_fade_strength=100
+
+# blur strength for the OSC alpha fade. caution: high values can take a lot of CPU time to render
+
+fade_blur_strength=100
+
+# use with "fade_blur_strength=0" to create a transparency box
+
+fade_transparency_strength=0
+
+# strength of the window title bar fade (0 to disable)
+
+window_fade_strength=100
+
+# blur strength for the window title bar. caution: high values can take a lot of CPU time to render
+
+window_fade_blur_strength=100
+
+# use with "window_fade_blur_strength=0" to create a transparency box
+
+window_fade_transparency_strength=0
+
+# thumbnail box padding around the image
+
+thumbnail_box_padding=4.5
+
+# round corner radius for thumbnail box border (0 to disable)
+
+thumbnail_box_radius=4
+
+# thumbnail box border outline size (thickness)
+
+thumbnail_box_outline_size=1
+
+
+
+# Button interaction settings
+
+# active button hover effects: glow, size, color, box; can use multiple separated by commas
+
+hover_effect=size,glow,color,box
+
+# relative size of a hovered button if "size" effect is active
+
+button_hover_size=115
+
+# relative size of a button when held/pressed. below 100 shrinks button when held down
+
+button_held_size=100
+
+# alpha of the hover background box when a button is held down
+
+button_held_box_alpha=18
+
+# glow intensity when "glow" hover effect is active
+
+button_glow_amount=5
+
+# relative size of a hovered slider handle (100 = no size change)
+
+slider_hover_size=100
+
+# enable tooltips for most buttons. seek and volume tooltips are always enabled
+
+tooltip_hints=yes
+
+
+
+# Progress bar settings
+
+# size ratio of the seekbar handle (range: 0 \~ 1)
+
+seek_handle_size=0.8
+
+# border thickness as a fraction of the handle radius
+
+seek_handle_border_size=0.42
+
+# border thickness when handle is hovered (set equal to seek_handle_border_size to disable)
+
+seek_handle_border_hover_size=0.31
+
+# seekbar height preset: small, medium, large, xlarge
+
+seekbar_height=medium
+
+# show seek range overlay
+
+seekrange=yes
+
+# transparency of the seek range
+
+seekrangealpha=150
+
+# update chapter markers on the seekbar when duration changes
+
+livemarkers=yes
+
+# use keyframes when dragging the seekbar
+
+seekbarkeyframes=yes
+
+# rounded corners seekbar slider
+
+slider_rounded_corners=yes
+
+
+
+# chapter nibble style: "gap", "triangle", "bar" or "single-bar"
+
+nibbles_style=gap
+
+# top chapter nibbles above seekbar
+
+nibbles_top=yes
+
+# bottom chapter nibbles below seekbar
+
+nibbles_bottom=yes
+
+
+
+# automatically set keyframes for the seekbar based on video length
+
+automatickeyframemode=yes
+
+# videos longer than this (in seconds) will have keyframes on the seekbar
+
+automatickeyframelimit=600
+
+
+
+# always show a small progress line at the bottom of the screen
+
+persistent_progress=no
+
+# height of the persistent progress bar
+
+persistent_progress_height=17
+
+# show cached buffer status in the persistent progress line
+
+persistent_buffer=no
+
+
+
+# Miscellaneous settings
+
+# only used at init to set visibility_mode(...)
+
+visibility=auto
+
+# visibility modes to cycle through, modes are separated by \_
+
+visibility_modes=never_auto_always
+
+# minimum interval between OSC redraws (in seconds)
+
+tick_delay=0.0167
+
+# use display FPS as the minimum redraw interval
+
+tick_delay_follow_display_fps=no
+
+
+
+# Elements Position
+
+# Useful when adjusting font size or type
+
+
+
+# title vertical offset relative to seekbar
+
+title_offset=20
+
+# title vertical offset if a chapter title is below it
+
+title_with_chapter_offset=5
+
+# chapter title vertical offset relative to seekbar
+
+chapter_title_offset=18
+
+# chapter offset when shown above title
+
+chapter_above_title_offset=3
+
+# time codes vertical offset relative to seekbar
+
+time_codes_offset=0
+
+# tooltip height position offset
+
+tooltip_height_offset=5
+
+# portrait window width trigger to move some elements
+
+portrait_window_trigger=950
+
+# hide volume bar trigger window width
+
+hide_volume_bar_trigger=1150
+
+# osc height
+
+osc_height=60
+
+
+
+## Mouse commands
+
+## details: https\://github.com/Samillion/ModernZ#mouse-commands-user-options
+
+
+
+# title mouse actions
+
+title_mbtn_left_command=script-binding stats/display-page-5
+
+title_mbtn_mid_command=show-text ${path}
+
+title_mbtn_right_command=script-binding select/select-watch-history
+
+
+
+# chapter title mouse actions
+
+chapter_title_mbtn_left_command=script-binding select/select-chapter
+
+chapter_title_mbtn_right_command=show-text ${chapter-list} 3000
+
+
+
+# seekbar wheel actions
+
+seekbar_wheel_up_command=seek 10
+
+seekbar_wheel_down_command=seek -10
+
+
+
+# playlist button mouse actions
+
+playlist_mbtn_left_command=script-binding select/select-playlist
+
+playlist_mbtn_right_command=script-binding select/menu
+
+
+
+# volume mouse actions
+
+vol_ctrl_mbtn_left_command=no-osd cycle mute
+
+vol_ctrl_mbtn_right_command=script-binding select/select-audio-device
+
+vol_ctrl_wheel_down_command=osd-msg add volume -5
+
+vol_ctrl_wheel_up_command=osd-msg add volume 5
+
+volumebar_wheel_down_command=osd-msg add volume -5
+
+volumebar_wheel_up_command=osd-msg add volume 5
+
+
+
+# audio button mouse actions
+
+audio_track_mbtn_left_command=script-binding select/select-aid
+
+audio_track_mbtn_mid_command=cycle audio down
+
+audio_track_mbtn_right_command=cycle audio
+
+audio_track_wheel_down_command=cycle audio
+
+audio_track_wheel_up_command=cycle audio down
+
+
+
+# subtitle button mouse actions
+
+sub_track_mbtn_left_command=script-binding select/select-sid
+
+sub_track_mbtn_mid_command=cycle sub down
+
+sub_track_mbtn_right_command=cycle sub
+
+sub_track_wheel_down_command=cycle sub
+
+sub_track_wheel_up_command=cycle sub down
+
+
+
+# play/pause button mouse actions
+
+play_pause_mbtn_left_command=cycle pause
+
+play_pause_mbtn_mid_command=cycle-values loop-playlist inf no
+
+play_pause_mbtn_right_command=cycle-values loop-file inf no
+
+
+
+# chapter skip buttons mouse actions
+
+chapter_prev_mbtn_left_command=add chapter -1
+
+chapter_prev_mbtn_mid_command=show-text ${chapter-list} 3000
+
+chapter_prev_mbtn_right_command=script-binding select/select-chapter
+
+
+
+chapter_next_mbtn_left_command=add chapter 1
+
+chapter_next_mbtn_mid_command=show-text ${chapter-list} 3000
+
+chapter_next_mbtn_right_command=script-binding select/select-chapter
+
+
+
+# playlist skip buttons mouse actions
+
+playlist_prev_mbtn_left_command=playlist-prev
+
+playlist_prev_mbtn_mid_command=show-text ${playlist} 3000
+
+playlist_prev_mbtn_right_command=script-binding select/select-playlist
+
+
+
+playlist_next_mbtn_left_command=playlist-next
+
+playlist_next_mbtn_mid_command=show-text ${playlist} 3000
+
+playlist_next_mbtn_right_command=script-binding select/select-playlist
+
+
+
+# fullscreen button mouse actions
+
+fullscreen_mbtn_left_command=cycle fullscreen
+
+fullscreen_mbtn_right_command=cycle window-maximized
+
+
+
+# info button mouse actions
+
+info_mbtn_left_command=script-message show_danmaku_keyboard
+
+info_mbtn_right_command=script-message open_add_total_menu
+
+
+
+# ontop (pin) button mouse actions
+
+ontop_mbtn_left_command=osd-msg cycle ontop
+
+
+
+# screenshot button mouse actions
+
+screenshot_mbtn_left_command=osd-msg screenshot video
+
+
+
+# loop file button mouse actions
+
+file_loop_mbtn_left_command=osd-msg cycle-values loop-file inf no
+
+file_loop_mbtn_right_command=osd-msg cycle-values loop-playlist inf no
+
+
+
+# speed button mouse actions
+
+speed_mbtn_left_command=osd-msg add speed 0.1
+
+speed_mbtn_right_command=osd-msg set speed 1
+
+speed_wheel_down_command=osd-msg add speed -0.25
+
+speed_wheel_up_command=osd-msg add speed 0.25
+17:uosc_danmaku.conf623:#滚动弹幕的显示时间
+scrolltime=40
+#固定弹幕的显示时间
+fixtime=5
+#字体(名称两边不需要使用引号""括住)
+fontname=思源黑体 Bold
+#大小
+fontsize=22
+#阴影
+shadow=0
+#粗体
+bold=yes
+#全部弹幕的显示范围(0.0-1.0)
+displayarea=0.1
+#描边 0-4
+outline=1
+#透明度
+opacity=0.6
+#指定弹幕屏蔽词文件路径(black.txt)，支持绝对路径和相对路径。文件内容以换行分隔
+##支持 lua 的正则表达式写法
+blacklist_path=~~/script-opts/blacklist.txt
+# 弹幕解析失败调用
+fallback_server=https://dmku.hls.one
+# 是否自动加载链接弹幕
+autoload_for_url=no15:visualizer.conf251:# mode=novideo, force
+mode=novideo
+# 默认频谱图形 name=avectorscope, avectorscope-cd, showfreqs, linefreqs, off ⇢（关闭）
+name=avectorscope
+# quality=verylow, low, medium, high, veryhigh
+quality=medium
+# forcewindow=yes, no
+forcewindow=yes13:dyn_menu.conf103:# Show the entire playback list; long lists are scrolled by menu.lua when needed.
+max_playlist_items=0
+15:recentmenu.conf197:# 是否记录历史播放
+enabled=yes
+# 记录条数
+length=20
+# 是否忽略同名系列
+ignore_same_series=yes
+# 是否减少 I/O 操作
+reduce_io=no
+# 文件保存路径
+# path="~~/recent.json"

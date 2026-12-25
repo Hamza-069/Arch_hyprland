@@ -9,11 +9,12 @@ Pipeline:
   Search enrichment -> installed Flacora extensions (Odesli resolves each
   Spotify track to Tidal, falling back to Tidal search from Spotify
   ISRC/title/artist/duration; Nereus downloads true lossless FLAC at the highest
-  available quality) -> tagged FLAC with embedded cover -> cover.jpg,
+  available quality, with Triton as a Tidal fallback and Hades as a Deezer
+  lossless fallback) -> tagged FLAC with embedded cover -> cover.jpg,
   playlist/album/artist/track JSON + CSV + M3U8, README.md.
   --format opus keeps the legacy spotdl/yt-dlp YouTube Music path.
-  When FLAC (Tidal) fails after retries, remaining tracks fall back to
-  YouTube Music via spotdl (re-encoded FLAC).
+  FLAC mode never silently degrades to YouTube Music: lossy-sourced fallback
+  is opt-in via --allow-youtube-fallback.
 
 Usage:
   spotify-save [options] URL [URL ...]
@@ -47,7 +48,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-VERSION = "1.4.1-ytm-fallback"
+VERSION = "1.5.0"
 
 HELP_TEXT = """spotify-save — save Spotify playlists, albums, artists and songs as tagged true-FLAC/Opus archives
 
@@ -65,7 +66,7 @@ URLs:
 Each playlist is saved to <dest>/<Playlist Name>/, each album to
 <dest>/<Artist> - <Album Name>/, each artist to <dest>/<Artist Name>/ and
 each song to <dest>/<Artist> - <Title>/:
-  NN - Artist - Title.flac ...   True lossless FLAC from Tidal via Flacora
+  NN - Artist - Title.flac ...   True lossless FLAC from Tidal/Deezer via Flacora
                                   (default) or Opus (--format opus)
   cover.jpg                      playlist/album cover, artist portrait or
                                   best-resolution track artwork
@@ -78,8 +79,12 @@ Options:
       --data-dir DIR   Cache and working directory
                        (default: ~/.local/share/spotify-save)
   -t, --threads N      Concurrent downloads for the initial pass (default: 3)
-      --format FMT     Audio format: flac (default; Flacora/Tidal true FLAC)
-                       or opus (legacy YouTube Music/spotdl)
+      --format FMT     Audio format: flac (default; true lossless Tidal/Deezer
+                       via Flacora) or opus (legacy YouTube Music/spotdl)
+      --allow-youtube-fallback
+                       In FLAC mode, allow remaining tracks to fall back to
+                       YouTube Music via spotdl (lossy-sourced FLAC, not true
+                       lossless). Off by default.
   -y, --yes            Skip the download-size confirmation prompt (y/N)
       --metadata-only  Fetch and enrich metadata only; do not download audio
       --skip-itunes    Do not query the iTunes Search API
@@ -96,12 +101,20 @@ Options:
   -h, --help           Show this help and exit
 
 Notes:
-  - FLAC downloads use the installed Flacora Nereus extension, which downloads
-    the true lossless Tidal FLAC stream at the highest available quality
-    (Hi-Res 24-bit when available, falling back to CD lossless 16-bit/44.1 kHz).
-    Each track is resolved from Spotify to Tidal via Flacora's Odesli extension,
-    with a Tidal search fallback (using Spotify ISRC/title/artist/duration) when
-    Odesli has no link. No lossy source and no lossy transcode are involved.
+  - FLAC downloads use installed Flacora lossless extensions. Each track is
+    resolved from Spotify to Tidal via Odesli, with a Tidal search fallback
+    (using Spotify ISRC/title/artist/duration) when Odesli has no link.
+    Nereus downloads the true lossless Tidal FLAC stream at the highest
+    available quality (Hi-Res 24-bit when available, falling back to CD
+    lossless 16-bit/44.1 kHz); if Nereus cannot deliver a track, Triton is
+    tried for the Tidal track, then Hades for the matching Deezer track
+    (using the enriched Deezer track ID / ISRC). No lossy source or lossy
+    transcode is involved unless you explicitly opt in with
+    --allow-youtube-fallback.
+  - --allow-youtube-fallback lets FLAC mode fall back to YouTube Music via
+    spotdl for tracks no lossless provider can deliver. Those files are
+    re-encoded lossy-sourced FLAC and are labelled as such in the archive
+    metadata/README.
   - --format opus opts into the legacy spotdl/yt-dlp YouTube Music path.
     Existing Opus files are left untouched when saving FLAC into the same
     folder; pass --format opus explicitly to resume an old Opus archive.
@@ -115,7 +128,8 @@ Notes:
     default (matching metadata and identical downloaded audio are pruned);
     use --keep-duplicates to keep every release track.
   - Requires ffmpeg and ffprobe on PATH (provided by the system), and Flacora
-    installed with its Nereus downloader extension (and ideally Odesli).
+    installed with its Nereus downloader extension (plus ideally Odesli, Triton
+    and Hades for resolution/fallback).
   - First run sets up a private venv in ~/.local/share/spotify-save/venv.
     Installing `uv` (e.g. `sudo pacman -S uv`) makes dependency setup much faster.
 """
@@ -260,8 +274,9 @@ def _bootstrap():
     os.execv(str(py), [str(py), str(Path(__file__).resolve()), *sys.argv[1:]])
 
 
-_early_exit()
-_bootstrap()
+if __name__ == "__main__":
+    _early_exit()
+    _bootstrap()
 
 import requests  # noqa: E402
 from rapidfuzz import fuzz  # noqa: E402
@@ -2767,7 +2782,7 @@ def get_missing(meta, dest: Path, fmt: str = "flac"):
 
 
 # ---------------------------------------------------------------------------
-# Flacora (Tidal true FLAC) download backend
+# Flacora (true lossless Tidal/Deezer FLAC) download backend
 # ---------------------------------------------------------------------------
 
 FLACORA_DEFAULT_QUALITY = "hires"
@@ -3224,6 +3239,61 @@ def _flacora_track_filename(position: int, digits: int, artist: str, title: str)
     return f"{prefix}{stem}{suffix}"
 
 
+FLACORA_PROVIDER_LABELS = {
+    "nereus": "Nereus (Tidal)",
+    "triton": "Triton (Tidal)",
+    "hades": "Hades (Deezer)",
+}
+
+
+def _forget_tidal_cache_entry(
+    spotify_url: str,
+    cache: dict,
+    cache_lock: threading.Lock,
+    cache_path: Path,
+):
+    if not spotify_url:
+        return
+    with cache_lock:
+        removed = cache.pop(spotify_url, None) is not None
+    if removed:
+        _save_flacora_link_cache(cache_path, cache, cache_lock)
+
+
+def _is_not_found_error(output: str) -> bool:
+    low = (output or "").casefold()
+    return any(
+        marker in low
+        for marker in (
+            "not found",
+            "404",
+            "no longer available",
+            "track unavailable",
+            "not available",
+        )
+    )
+
+
+def _deezer_track_url(track: dict, log_chunks: list):
+    dz = track.get("deezer")
+    did = dz.get("id") if isinstance(dz, dict) else None
+    if not did:
+        try:
+            matched = match_deezer(track)
+        except Exception as exc:
+            log_chunks.append(f"Deezer search failed: {exc}")
+            matched = None
+        if isinstance(matched, dict) and matched.get("id"):
+            did = matched["id"]
+            log_chunks.append(
+                f"Deezer search matched: {matched.get('title')} — "
+                f"{matched.get('artist')} (id {did})"
+            )
+    if not did:
+        return None
+    return f"https://www.deezer.com/track/{did}"
+
+
 def _flacora_download_one(
     track: dict,
     dest: Path,
@@ -3234,7 +3304,7 @@ def _flacora_download_one(
     cache_path: Path,
     quality: str,
     fallback: str,
-    nereus: Path,
+    nereus: Path | None,
 ):
     pos = int(track["position"])
     title = track.get("title") or "Untitled"
@@ -3247,44 +3317,102 @@ def _flacora_download_one(
     try:
         if not spotify_url:
             raise RuntimeError("track has no Spotify URL")
-        tidal_url = _resolve_tidal_url(
-            track, spotify_url, workdir, cache, cache_lock, cache_path, log_chunks
-        )
         staging = Path(tempfile.mkdtemp(prefix=".spotify-save-flacora-", dir=str(dest)))
-        cmd_args = [
-            tidal_url,
-            "--quality",
-            quality,
-            "--fallback",
-            fallback,
-            "--output",
-            str(staging),
-        ]
-        log_chunks.append(f"$ {nereus} {' '.join(cmd_args)}")
-        rc, output = _run_flacora_extension(
-            nereus, cmd_args, workdir, timeout=FLACORA_EXT_TIMEOUT
-        )
-        if output:
-            log_chunks.append(output.rstrip())
-        if rc != 0:
-            raise RuntimeError(
-                f"Flacora Nereus failed for {tidal_url} "
-                f"(rc={rc}: {_flacora_last_message(output)})"
+        tidal_url = None
+        try:
+            tidal_url = _resolve_tidal_url(
+                track, spotify_url, workdir, cache, cache_lock, cache_path, log_chunks
             )
-        flacs = [
-            p for p in staging.glob("*.flac") if p.is_file() and p.stat().st_size > 0
-        ]
-        if not flacs:
+        except Exception as exc:
+            log_chunks.append(f"Tidal link resolution failed: {exc}")
+        deezer_url = _deezer_track_url(track, log_chunks)
+        if not tidal_url and not deezer_url:
+            raise RuntimeError("could not resolve a Tidal or Deezer track URL")
+
+        attempts = []
+        if tidal_url:
+            if nereus is not None:
+                attempts.append(
+                    (
+                        "nereus",
+                        nereus,
+                        [
+                            tidal_url,
+                            "--quality",
+                            quality,
+                            "--fallback",
+                            fallback,
+                        ],
+                        tidal_url,
+                    )
+                )
+            triton = _flacora_extension_executable("triton")
+            if triton is not None:
+                attempts.append(("triton", triton, [tidal_url], tidal_url))
+        if deezer_url:
+            hades = _flacora_extension_executable("hades")
+            if hades is not None:
+                attempts.append(("hades", hades, [deezer_url], deezer_url))
+        if not attempts:
             raise RuntimeError(
-                "Flacora Nereus did not save a FLAC file "
-                f"({_flacora_last_message(output)})"
+                "no lossless Flacora downloader is installed "
+                "(need Nereus, Triton or Hades)"
             )
-        src = max(flacs, key=lambda p: p.stat().st_size)
-        # Validate that Nereus produced a real FLAC container before tagging.
-        audio = FLAC(str(src))
-        if not audio.info or int(audio.info.sample_rate) <= 0:
-            raise RuntimeError("Flacora Nereus output is not a valid FLAC file")
-        del audio
+
+        chosen = None
+        errors = []
+        for provider, executable, provider_args, source_url in attempts:
+            label = FLACORA_PROVIDER_LABELS.get(provider, provider)
+            outdir = staging / provider
+            outdir.mkdir(parents=True, exist_ok=True)
+            cmd_args = [*provider_args, "--output", str(outdir)]
+            log_chunks.append(f"$ {executable} {' '.join(cmd_args)}")
+            rc, output = _run_flacora_extension(
+                executable, cmd_args, workdir, timeout=FLACORA_EXT_TIMEOUT
+            )
+            if output:
+                log_chunks.append(output.rstrip())
+            if rc != 0:
+                msg = _flacora_last_message(output)
+                errors.append(f"{label}: {msg}")
+                log_chunks.append(f"{label} failed (rc={rc}): {msg}")
+                if (
+                    provider in ("nereus", "triton")
+                    and _is_not_found_error(output)
+                    and spotify_url
+                ):
+                    _forget_tidal_cache_entry(
+                        spotify_url, cache, cache_lock, cache_path
+                    )
+                continue
+            flacs = [
+                p
+                for p in outdir.glob("*.flac")
+                if p.is_file() and p.stat().st_size > 0
+            ]
+            if not flacs:
+                msg = "did not save a FLAC file"
+                errors.append(f"{label}: {msg}")
+                log_chunks.append(f"{label} failed: {msg}")
+                continue
+            src = max(flacs, key=lambda p: p.stat().st_size)
+            try:
+                audio = FLAC(str(src))
+                if not audio.info or int(audio.info.sample_rate) <= 0:
+                    raise RuntimeError("invalid FLAC stream")
+            except Exception as exc:
+                errors.append(f"{label}: invalid FLAC ({exc})")
+                log_chunks.append(f"{label} produced an invalid FLAC: {exc}")
+                continue
+            chosen = (provider, label, source_url, src, output)
+            break
+
+        if chosen is None:
+            raise RuntimeError(
+                "all lossless providers failed: " + "; ".join(errors)
+            )
+        provider, label, source_url, src, output = chosen
+
         cover = _download_track_cover(track)
         if not cover:
             try:
@@ -3299,7 +3427,7 @@ def _flacora_download_one(
             except Exception:
                 cover = None
         tag_track = dict(track)
-        tag_track["comment"] = tidal_url
+        tag_track["comment"] = source_url
         tag_track["youtube_url"] = None
         tag_track["download_url"] = None
         _write_audio_metadata(src, tag_track, "flac", cover)
@@ -3313,7 +3441,10 @@ def _flacora_download_one(
             "position": pos,
             "ok": True,
             "path": target,
-            "tidal_url": tidal_url,
+            "provider": provider,
+            "provider_label": label,
+            "source_url": source_url,
+            "tidal_url": tidal_url if provider in ("nereus", "triton") else None,
             "quality": quality_text,
             "log": "\n".join(log_chunks),
         }
@@ -3349,16 +3480,24 @@ def _flacora_download_batch(
     stamp = time.strftime("%Y%m%d_%H%M%S")
     log_file = logs_dir / f"{tag}_{stamp}_flacora.log"
     nereus = _flacora_extension_executable("nereus")
-    if nereus is None:
+    available_providers = [
+        name
+        for name in ("nereus", "triton", "hades")
+        if _flacora_extension_executable(name) is not None
+    ]
+    if not available_providers:
         raise RuntimeError(
-            "Flacora's Nereus downloader extension is not installed "
-            f"(looked in {_flacora_root() / 'extensions' / 'nereus'})"
+            "no Flacora lossless downloader extension is installed "
+            f"(looked in {_flacora_root() / 'extensions'} for nereus, triton, hades)"
         )
     quality, fallback = _flacora_quality_options()
     digits = max(2, len(str(meta["total_items"])))
     workers = max(1, min(int(threads), len(tracks)))
+    chain = " -> ".join(
+        FLACORA_PROVIDER_LABELS.get(name, name) for name in available_providers
+    )
     print(
-        f"  Flacora (Tidal true FLAC, quality={quality}, fallback={fallback}) "
+        f"  Flacora true lossless ({chain}; Nereus quality={quality}, fallback={fallback}) "
         f"downloading {len(tracks)} track(s) with threads={workers} ...",
         flush=True,
     )
@@ -3401,8 +3540,10 @@ def _flacora_download_batch(
                     print(f"    [{pos:0{digits}d}] {line}", flush=True)
             if res.get("ok"):
                 q = res.get("quality") or "FLAC"
+                provider_label = res.get("provider_label") or "Flacora"
+                source_url = res.get("source_url") or res.get("tidal_url") or ""
                 print(
-                    f"    pos {pos}: saved {res['path'].name} — Tidal {res['tidal_url']} ({q})",
+                    f"    pos {pos}: saved {res['path'].name} — {provider_label} {source_url} ({q})",
                     flush=True,
                 )
             else:
@@ -3418,6 +3559,7 @@ def _download_all_flacora(
     threads: int,
     verbose: bool,
     retries: bool,
+    allow_lossy_fallback: bool = False,
 ):
     cache_path = workdir / "flacora_tidal_links.json"
     cache = {}
@@ -3479,18 +3621,27 @@ def _download_all_flacora(
             else:
                 no_progress = 0
             if no_progress >= 2 and idx >= 2:
-                print("  Retry passes are not making progress; stopping Tidal retries.", flush=True)
+                print("  Retry passes are not making progress; stopping lossless retries.", flush=True)
                 break
 
     # ------------------------------------------------------------------
-    # Fallback: tracks that Tidal/Flacora could not deliver -> YouTube Music
-    # via spotdl (re-encoded FLAC so the archive stays uniform).
+    # Opt-in fallback: tracks no lossless provider could deliver -> YouTube
+    # Music via spotdl (lossy-sourced, re-encoded to FLAC). Disabled by
+    # default so FLAC archives are never silently degraded to lossy audio.
     # ------------------------------------------------------------------
     missing = get_missing(meta, dest, "flac")
-    if missing and retries:
+    if missing and retries and not allow_lossy_fallback:
+        print(
+            f"  Leaving {len(missing)} track(s) missing: no lossless provider could "
+            "deliver them (re-run later, or pass --allow-youtube-fallback to opt "
+            "into lossy-sourced YouTube Music FLAC).",
+            flush=True,
+        )
+    if missing and retries and allow_lossy_fallback:
         single = meta.get("kind") == "track"
         print(
-            f"  Falling back to YouTube Music for {len(missing)} remaining track(s) ...",
+            f"  Falling back to YouTube Music for {len(missing)} remaining track(s) "
+            "(--allow-youtube-fallback) ...",
             flush=True,
         )
         sub = [by_song[int(t["position"])] for t in missing if int(t["position"]) in by_song]
@@ -3761,11 +3912,19 @@ def download_all(
     verbose=False,
     retries=True,
     fmt: str = "flac",
+    allow_lossy_fallback: bool = False,
 ):
     dest.mkdir(parents=True, exist_ok=True)
     if fmt == "flac":
         return _download_all_flacora(
-            meta, songs, dest, workdir, threads, verbose, retries
+            meta,
+            songs,
+            dest,
+            workdir,
+            threads,
+            verbose,
+            retries,
+            allow_lossy_fallback=allow_lossy_fallback,
         )
     single = meta.get("kind") == "track"
     by_pos = {int(s["list_position"]): s for s in songs}
@@ -4110,6 +4269,35 @@ def _backfill_missing_audio_metadata(
     return repaired
 
 
+SOURCE_PROVIDER_LABELS = {
+    "tidal": "Tidal",
+    "deezer": "Deezer",
+    "youtube": "YouTube Music",
+    "other": "other source",
+    "unknown": "unknown source",
+}
+
+
+def _source_provider(url) -> str:
+    if not url:
+        return "unknown"
+    low = str(url).lower()
+    if "tidal.com/" in low:
+        return "tidal"
+    if "deezer.com/" in low:
+        return "deezer"
+    if "youtube.com/" in low or "youtu.be/" in low:
+        return "youtube"
+    return "other"
+
+
+def _source_downloaded_label(url) -> str:
+    provider = _source_provider(url)
+    if provider in ("tidal", "deezer"):
+        return f"{SOURCE_PROVIDER_LABELS[provider]} via Flacora"
+    return SOURCE_PROVIDER_LABELS.get(provider, "Flacora")
+
+
 def export_archive(meta: dict, dest: Path, workdir: Path):
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
@@ -4155,6 +4343,7 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
     cover_sources = Counter()
     cover_dims = Counter()
     cover_dims_by_source = {}
+    source_providers = Counter()
     total_dur = 0.0
     total_bytes = 0
 
@@ -4238,6 +4427,8 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
             continue
 
         fl = read_audio(p)
+        source_provider = _source_provider(fl.get("source_url"))
+        source_providers[source_provider] += 1
         info = fl["info"]
         dur = float(info["length"])
         total_dur += dur
@@ -4286,6 +4477,7 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
             "bitrate_kbps": round(fl["size_bytes"] * 8 / dur / 1000, 1) if dur else None,
             "embedded_cover": fl["picture"],
             "source_url": fl.get("source_url"),
+            "source_provider": source_provider,
             "tidal_url": fl.get("tidal_url"),
             "youtube_url": fl.get("youtube_url"),
             "youtube_video_id": fl.get("youtube_video_id"),
@@ -4403,6 +4595,19 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
     else:
         cover_block = None
 
+    provider_counts = {
+        key: source_providers.get(key, 0)
+        for key in ("tidal", "deezer", "youtube", "other", "unknown")
+        if source_providers.get(key, 0)
+    }
+    lossy_tracks = provider_counts.get("youtube", 0)
+    unknown_tracks = provider_counts.get("other", 0) + provider_counts.get("unknown", 0)
+    lossless_tracks = provider_counts.get("tidal", 0) + provider_counts.get("deezer", 0)
+    all_true_lossless = fmt == "flac" and lossy_tracks == 0 and unknown_tracks == 0
+
+    def _count_phrase(count, noun="track"):
+        return f"{count} {noun}{'' if count == 1 else 's'}"
+
     if fmt == "opus":
         audio_block = {
             "output_format": "Opus",
@@ -4422,38 +4627,110 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
                 "(Opus ~981 kbps) and Spotify Premium 256 kbps AAC streams require "
                 "authenticated account cookies, which were not available."
             ),
+            "source_providers": dict(provider_counts),
+            "all_true_lossless": False,
         }
     else:
+        flac_parts = []
+        if provider_counts.get("tidal"):
+            flac_parts.append(
+                f"Tidal ({_count_phrase(provider_counts['tidal'])}) via Flacora "
+                "Nereus/Triton"
+            )
+        if provider_counts.get("deezer"):
+            flac_parts.append(
+                f"Deezer ({_count_phrase(provider_counts['deezer'])}) via Flacora Hades"
+            )
+        if lossy_tracks:
+            flac_parts.append(
+                f"YouTube Music ({_count_phrase(lossy_tracks)}) via spotdl — "
+                "lossy-sourced FLAC re-encode"
+            )
+        if unknown_tracks:
+            flac_parts.append(
+                f"{_count_phrase(unknown_tracks)} with an unknown/unrecognised source URL"
+            )
+        flac_source_summary = "; ".join(flac_parts) or "no audio source URLs found"
+        if all_true_lossless:
+            flac_source = (
+                f"{flac_source_summary} — true lossless FLAC downloaded via Flacora"
+            )
+            flac_note = (
+                "No lossy source or lossy transcode is involved. Each file keeps the "
+                "native bit depth and sample rate of the lossless stream returned by "
+                "the provider (Hi-Res 24-bit when available, otherwise CD lossless "
+                "16-bit/44.1 kHz for Tidal; CD lossless 16-bit/44.1 kHz for Deezer)."
+            )
+        elif lossy_tracks and not lossless_tracks and not unknown_tracks:
+            flac_source = (
+                "YouTube Music via spotdl — lossy-sourced, re-encoded to FLAC "
+                "(not true lossless)"
+            )
+            flac_note = (
+                "WARNING: every file is a lossy-sourced FLAC re-encode from YouTube "
+                "Music; no true lossless source was used."
+            )
+        else:
+            warnings = []
+            if lossy_tracks:
+                warnings.append(
+                    f"{_count_phrase(lossy_tracks)} came from YouTube Music via "
+                    "spotdl (lossy-sourced, re-encoded to FLAC) and are not true lossless"
+                )
+            if unknown_tracks:
+                warnings.append(
+                    f"{_count_phrase(unknown_tracks)} have an unknown/unrecognised "
+                    "source URL"
+                )
+            tail = (
+                f" The remaining {_count_phrase(lossless_tracks)} are true lossless "
+                "FLAC from Tidal/Deezer via Flacora."
+                if lossless_tracks
+                else ""
+            )
+            flac_source = flac_source_summary
+            flac_note = "WARNING: " + "; ".join(warnings) + "." + tail
         audio_block = {
             "output_format": "FLAC",
             "sample_rate_hz": sample_rates.most_common(1)[0][0] if sample_rates else None,
             "bits_per_sample": bit_depths.most_common(1)[0][0] if bit_depths else None,
             "channels": channels_c.most_common(1)[0][0] if channels_c else None,
-            "source": (
-                "Tidal — true lossless FLAC downloaded via Flacora (Odesli resolves "
-                "each Spotify track to Tidal; Nereus downloads at the highest available "
-                "quality: Hi-Res 24-bit preferred, CD 16-bit/44.1 kHz lossless fallback)"
-            ),
-            "note": (
-                "No lossy source or lossy transcode is involved. Each file keeps the "
-                "native bit depth and sample rate of the Tidal stream Nereus returned "
-                "(Hi-Res 24-bit when available, otherwise CD lossless 16-bit/44.1 kHz)."
-            ),
+            "source": flac_source,
+            "note": flac_note,
+            "source_providers": dict(provider_counts),
+            "all_true_lossless": all_true_lossless,
         }
     if fmt == "flac":
-        audio_source_desc = (
-            "Flacora extensions (Odesli + Nereus): true lossless Tidal FLAC at the "
-            "highest available quality, and Tidal source URL (embedded in comment tag)"
-        )
-        source_url_label = "Tidal source URL"
-        downloaded_from_label = "Tidal via Flacora"
+        present_providers = [
+            key
+            for key in ("tidal", "deezer", "youtube", "other", "unknown")
+            if provider_counts.get(key)
+        ]
+        if present_providers:
+            source_url_label = (
+                "/".join(SOURCE_PROVIDER_LABELS[key] for key in present_providers)
+                + " source URL"
+            )
+        else:
+            source_url_label = "source URL"
+        if all_true_lossless:
+            audio_source_desc = (
+                f"Flacora lossless extensions ({flac_source_summary}): true lossless "
+                "FLAC at the highest available quality, and source URL (embedded in "
+                "comment tag)"
+            )
+        else:
+            audio_source_desc = (
+                f"Flacora lossless extensions plus fallback ({flac_source_summary}): "
+                "audio source URL (embedded in comment tag); see audio.note for "
+                "provenance"
+            )
     else:
         audio_source_desc = (
             "YouTube Music (via spotdl/yt-dlp): audio stream and YouTube source URL "
             "(embedded in comment tag)"
         )
         source_url_label = "YouTube source URL"
-        downloaded_from_label = "YouTube Music"
     if kind == "playlist":
         metadata_sources = [
             "Spotify partner GraphQL API (public web-player token): playlist/track metadata, album, cover, track/disc numbers, dates, durations, explicit flags, added_at/by, playcount, audio attributes",
@@ -4599,6 +4876,8 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
             "audio_sample_rates_hz": {str(k): v for k, v in sample_rates.items()},
             "audio_bit_depths": {str(k): v for k, v in bit_depths.items()},
             "audio_channels": {str(k): v for k, v in channels_c.items()},
+            "audio_source_providers": dict(provider_counts),
+            "audio_all_true_lossless": all_true_lossless,
             "embedded_cover_dimensions": dict(cover_dims),
             "embedded_cover_dimensions_by_source": {
                 k: dict(v) for k, v in cover_dims_by_source.items()
@@ -4629,8 +4908,8 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
         "position", "title", "artists", "primary_artist", "album", "album_artist",
         "album_type", "release_date", "year", "track_number", "tracks_count",
         "disc_number", "disc_count", "duration_sec", "explicit", "isrc", "label",
-        "genres", "spotify_id", "spotify_url", "source_url", "tidal_url",
-        "youtube_url", "added_at", "added_by",
+        "genres", "spotify_id", "spotify_url", "source_url", "source_provider",
+        "tidal_url", "youtube_url", "added_at", "added_by",
         "playcount", "bpm_spotify", "key_spotify", "camelot_spotify", "artwork_source",
         "artwork_url", "filename", "file_duration_sec", "sample_rate_hz",
         "bits_per_sample", "channels", "file_bitrate_kbps", "file_size_bytes",
@@ -4665,6 +4944,7 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
                 "spotify_id": e.get("spotify_id") or "",
                 "spotify_url": e.get("spotify_url") or "",
                 "source_url": fl.get("source_url") or "",
+                "source_provider": fl.get("source_provider") or "",
                 "tidal_url": fl.get("tidal_url") or "",
                 "youtube_url": fl.get("youtube_url") or "",
                 "added_at": e.get("added_at") or "",
@@ -4752,11 +5032,39 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
 - Higher-quality authenticated streams — YouTube Premium Opus (~981 kbps) or Spotify Premium 256 kbps AAC — require account cookies, which were not available.
 """
     else:
+        if all_true_lossless:
+            if provider_counts.get("tidal") and provider_counts.get("deezer"):
+                src_line = (
+                    f"- Audio source: **Tidal** ({_count_phrase(provider_counts['tidal'])}) "
+                    f"and **Deezer** ({_count_phrase(provider_counts['deezer'])}) — true "
+                    "lossless FLAC downloaded via Flacora (Tidal via Nereus/Triton; "
+                    "Deezer via Hades)."
+                )
+            elif provider_counts.get("deezer"):
+                src_line = (
+                    f"- Audio source: **Deezer** ({_count_phrase(provider_counts['deezer'])}) "
+                    "— true lossless FLAC downloaded via Flacora Hades."
+                )
+            else:
+                src_line = (
+                    f"- Audio source: **Tidal** ({_count_phrase(provider_counts['tidal'])}) "
+                    "— true lossless FLAC downloaded via Flacora (Nereus, with Triton "
+                    "as fallback; Hi-Res 24-bit preferred, CD lossless 16-bit/44.1 kHz "
+                    "fallback)."
+                )
+            note_line = (
+                "- No lossy source or lossy transcode is involved; each file keeps the "
+                "native bit depth and sample rate of the lossless stream returned by "
+                "the provider."
+            )
+        else:
+            src_line = f"- Audio source: {flac_source_summary}."
+            note_line = f"- {flac_note}"
         audio_section = f"""## Audio format & quality
 
 - Files are **FLAC** ({bd_desc}, {ch_desc}); sample rates: {sr_desc}.
-- Audio source: **Tidal** true lossless FLAC downloaded via Flacora — Odesli resolves each Spotify track to its Tidal track URL, then Nereus downloads the highest available quality (Hi-Res 24-bit preferred, CD lossless 16-bit/44.1 kHz fallback).
-- No lossy source or lossy transcode is involved; each file keeps the native bit depth and sample rate of the Tidal stream returned by Nereus.
+{src_line}
+{note_line}
 """
     if kind == "playlist":
         spotify_extra = ", added_at/by, playcount, BPM/key/Camelot"
@@ -4808,7 +5116,7 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
                         if e.get("playability_reason")
                         else ""
                     )
-                    + f", but was found and downloaded from {downloaded_from_label}."
+                    + f", but was found and downloaded from {_source_downloaded_label((e.get('file') or {}).get('source_url'))}."
                 )
         notes.append(
             "- Duplicate track titles, if any, remain unique because of the playlist-position filename prefix."
@@ -4867,7 +5175,7 @@ Saved from Spotify playlist **{meta['name']}** (owner: {meta.get('owner')}).
                         if e.get("playability_reason")
                         else ""
                     )
-                    + f", but was found and downloaded from {downloaded_from_label}."
+                    + f", but was found and downloaded from {_source_downloaded_label((e.get('file') or {}).get('source_url'))}."
                 )
         if not skipped_items:
             notes.append("- No album tracks were skipped.")
@@ -4938,7 +5246,7 @@ Saved from Spotify album **{album_title}** by {album_credit}.
                         if e.get("playability_reason")
                         else ""
                     )
-                    + f", but was found and downloaded from {downloaded_from_label}."
+                    + f", but was found and downloaded from {_source_downloaded_label((e.get('file') or {}).get('source_url'))}."
                 )
         if not skipped_items and not rel_errors:
             notes.append("- No artist tracks were skipped.")
@@ -5294,6 +5602,7 @@ def process_url(url: str, dest_root: Path, args):
         verbose=args.verbose,
         retries=not args.no_retries,
         fmt=fmt,
+        allow_lossy_fallback=bool(getattr(args, "allow_youtube_fallback", False)),
     )
     pruned = _prune_exact_audio_duplicates(meta, dest, fmt)
     if pruned:
@@ -5334,7 +5643,7 @@ def build_arg_parser():
         prog="spotify-save",
         description=(
             "Save Spotify playlists, albums, artists or single tracks as tagged FLAC "
-            "(default, Tidal via Flacora) or Opus archives with full metadata and cover art."
+            "(default, true lossless Tidal/Deezer via Flacora) or Opus archives with full metadata and cover art."
         ),
         epilog=(
             "Existing files are skipped, so re-running a URL resumes an interrupted job. "
@@ -5372,8 +5681,8 @@ def build_arg_parser():
         default=None,
         metavar="FMT",
         help=(
-            "Audio format: flac (default; Flacora/Tidal true FLAC) or opus "
-            "(legacy spotdl/yt-dlp YouTube Music). Existing files of the "
+            "Audio format: flac (default; true lossless Tidal/Deezer via Flacora) "
+            "or opus (legacy spotdl/yt-dlp YouTube Music). Existing files of the "
             "selected format are skipped on resume"
         ),
     )
@@ -5405,6 +5714,14 @@ def build_arg_parser():
         "--no-retries",
         action="store_true",
         help="Skip retry passes after the initial download pass",
+    )
+    ap.add_argument(
+        "--allow-youtube-fallback",
+        action="store_true",
+        help=(
+            "In FLAC mode, allow tracks no lossless provider can deliver to fall "
+            "back to YouTube Music via spotdl (lossy-sourced FLAC; not true lossless)"
+        ),
     )
     ap.add_argument(
         "-v",
@@ -5476,7 +5793,7 @@ def main():
 
         def format_select_html(selected: str) -> str:
             labels = {
-                "flac": "FLAC · Tidal lossless (highest quality)",
+                "flac": "FLAC · Tidal/Deezer lossless (highest quality)",
                 "opus": "Opus · YouTube Music (legacy, smaller)",
             }
             options = []
@@ -5491,9 +5808,9 @@ def main():
                 "<select id='format' name='format'>"
                 + "".join(options)
                 + "</select>"
-                "<p class='hint'>FLAC downloads true lossless Tidal audio via Flacora "
-                "at the highest available quality. Opus uses the legacy YouTube Music "
-                "path and is much smaller.</p>"
+                "<p class='hint'>FLAC downloads true lossless Tidal/Deezer audio via "
+                "Flacora at the highest available quality. Opus uses the legacy YouTube "
+                "Music path and is much smaller.</p>"
             )
 
         def save_page_html(selected_fmt: str, extra: str = "") -> str:
