@@ -1,4 +1,6 @@
 *.env
 config/kitty/kitty.conf.bak
 etc/__pycache__/
+config/mpv/recent.json
+config/mpv/danmaku-history.json
 
