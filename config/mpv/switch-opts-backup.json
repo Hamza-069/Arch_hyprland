@@ -230,12 +230,7 @@ cycle-sampling=
 toggle-mouse-look=Ctrl+MBTN_LEFT
 reset-view=Alt+g
 show-help=Alt+h
-14:sub_assrt.conf218:# API token, 可以在 https://assrt.net 上注册账号后在个人界面获取，填写后把 api_token 前面的#号删除掉才起作用
-# api_token=
-# 设置是否使用https
-use_https=no
-# 代理设置
-# proxy=""14:thumbfast.conf912:# Socket path (leave empty for auto)
+14:thumbfast.conf912:# Socket path (leave empty for auto)
 socket=
 
 # Thumbnail path (leave empty for auto)
@@ -276,7 +271,7 @@ direct_io=no
 
 # Custom path to the mpv executable
 mpv_path=mpv
-12:modernz.conf15504:# Language and display
+12:modernz.conf15508:# Language and display
 
 # set language (for available options, see: https\://github.com/Samillion/ModernZ/blob/main/docs/TRANSLATIONS.md)
 
@@ -1136,9 +1131,9 @@ fullscreen_mbtn_right_command=cycle window-maximized
 
 # info button mouse actions
 
-info_mbtn_left_command=script-message show_danmaku_keyboard
+info_mbtn_left_command=script-binding jamak/jamak-search
 
-info_mbtn_right_command=script-message open_add_total_menu
+info_mbtn_right_command=script-binding mpvsubsync/mpvsubsync-menu
 
 
 
@@ -1171,31 +1166,7 @@ speed_mbtn_right_command=osd-msg set speed 1
 speed_wheel_down_command=osd-msg add speed -0.25
 
 speed_wheel_up_command=osd-msg add speed 0.25
-17:uosc_danmaku.conf623:#滚动弹幕的显示时间
-scrolltime=40
-#固定弹幕的显示时间
-fixtime=5
-#字体(名称两边不需要使用引号""括住)
-fontname=思源黑体 Bold
-#大小
-fontsize=22
-#阴影
-shadow=0
-#粗体
-bold=yes
-#全部弹幕的显示范围(0.0-1.0)
-displayarea=0.1
-#描边 0-4
-outline=1
-#透明度
-opacity=0.6
-#指定弹幕屏蔽词文件路径(black.txt)，支持绝对路径和相对路径。文件内容以换行分隔
-##支持 lua 的正则表达式写法
-blacklist_path=~~/script-opts/blacklist.txt
-# 弹幕解析失败调用
-fallback_server=https://dmku.hls.one
-# 是否自动加载链接弹幕
-autoload_for_url=no15:visualizer.conf251:# mode=novideo, force
+15:visualizer.conf251:# mode=novideo, force
 mode=novideo
 # 默认频谱图形 name=avectorscope, avectorscope-cd, showfreqs, linefreqs, off ⇢（关闭）
 name=avectorscope

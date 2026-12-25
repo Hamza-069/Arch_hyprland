@@ -286,8 +286,8 @@ local user_opts = {
     fullscreen_mbtn_right_command = "cycle window-maximized",
 
     -- info button mouse actions
-    info_mbtn_left_command = "script-message show_danmaku_keyboard",
-    info_mbtn_right_command = "script-message open_add_total_menu",
+    info_mbtn_left_command = "script-binding jamak/jamak-search",
+    info_mbtn_right_command = "script-binding mpvsubsync/mpvsubsync-menu",
 
     -- ontop (pin) button mouse actions
     ontop_mbtn_left_command = "osd-msg cycle ontop",
@@ -417,7 +417,7 @@ local language = {
         unshuffle = "Shuffle playlist off",
         speed_control = "Playback speed",
         screenshot = "Screenshot",
-        stats_info = "Danmaku",
+        stats_info = "Online Subtitles (left: search, right: sync)",
         cache = "Cache",
         buffering = "Buffering",
         zoom_in = "Zoom in",
