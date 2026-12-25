@@ -8,6 +8,7 @@ local browser = "firefox"
 local music = "env LD_PRELOAD=/usr/lib/spotify-adblock.so spotify"
 local colorpicker = "kcolorchooser --color $(hyprpicker -u 60 -c) | wl-copy "
 local calc = "rofi -show calc -modi calc -no-show-match -no-sort -no-history -lines 0"
+local player = "mpv"
 
 ---- KEYBINDINGS ----
 local mainMod = "SUPER" -- Sets "Windows" key as main modifier
@@ -27,7 +28,7 @@ hl.bind(mainMod .. " + Q", hl.dsp.exec_cmd(terminal))
 hl.bind(mainMod .. " + D", hl.dsp.exec_cmd("dolphin"))
 hl.bind(mainMod .. " + E", hl.dsp.exec_cmd(fileManager))
 hl.bind(mainMod .. " + B", hl.dsp.exec_cmd(browser))
-hl.bind(mainMod .. " + X", hl.dsp.exec_cmd(editor))
+hl.bind(mainMod .. " + X", hl.dsp.exec_cmd(player))
 hl.bind(mainMod .. " + M", hl.dsp.exec_cmd(music))
 -- Rofi: launcher, calculator
 hl.bind(mainMod .. " + R", hl.dsp.exec_cmd("sh -c 'pkill rofi || exec " .. menu .. "'"))
