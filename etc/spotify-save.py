@@ -281,6 +281,7 @@ if __name__ == "__main__":
 import requests  # noqa: E402
 from rapidfuzz import fuzz  # noqa: E402
 from mutagen.flac import FLAC, Picture  # noqa: E402
+from mutagen.mp4 import MP4, MP4Cover, MP4FreeForm  # noqa: E402
 from mutagen.oggopus import OggOpus  # noqa: E402
 from ytmusicapi import YTMusic  # noqa: E402
 
@@ -491,6 +492,21 @@ def image_dimensions(data: bytes):
     if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
         w, h = struct.unpack(">II", data[16:24])
         return int(w), int(h)
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP" and len(data) >= 30:
+        chunk = data[12:16]
+        if chunk == b"VP8 " and data[23:26] == b"\x9d\x01\x2a":
+            w = int.from_bytes(data[26:28], "little") & 0x3FFF
+            h = int.from_bytes(data[28:30], "little") & 0x3FFF
+            return int(w), int(h)
+        if chunk == b"VP8L" and data[20] == 0x2F:
+            bits = int.from_bytes(data[21:25], "little")
+            w = (bits & 0x3FFF) + 1
+            h = ((bits >> 14) & 0x3FFF) + 1
+            return int(w), int(h)
+        if chunk == b"VP8X" and len(data) >= 30:
+            w = int.from_bytes(data[24:27], "little") + 1
+            h = int.from_bytes(data[27:30], "little") + 1
+            return int(w), int(h)
     if data[:2] == b"\xff\xd8":
         i, n = 2, len(data)
         while i < n:
@@ -545,12 +561,154 @@ def _picture_info(pic):
     }
 
 
+M4A_ATOM_TO_CANON = {
+    "©nam": "title",
+    "©ART": "artist",
+    "aART": "albumartist",
+    "©alb": "album",
+    "©day": "date",
+    "©gen": "genre",
+    "©cmt": "comment",
+    "©too": "encoder",
+    "©wrt": "composer",
+    "©lyr": "lyrics",
+    "cprt": "copyright",
+}
+M4A_FREEFORM_TO_CANON = {
+    "isrc": "isrc",
+    "label": "encodedby",
+    "encodedby": "encodedby",
+    "woas": "woas",
+    "bpm": "bpm",
+    "initialkey": "initialkey",
+    "camelot": "camelot",
+    "genres": "genres",
+    "album_type": "album_type",
+    "explicit": "explicit",
+    "playcount": "playcount",
+    "added_at": "added_at",
+    "added_by": "added_by",
+    "spotify_id": "spotify_id",
+    "spotify_album_id": "spotify_album_id",
+    "spotify_album_url": "spotify_album_url",
+    "source_provider": "source_provider",
+    "upc": "upc",
+}
+M4A_FREEFORM_MAP = {
+    "isrc": "ISRC",
+    "encodedby": "LABEL",
+    "woas": "WOAS",
+    "bpm": "BPM",
+    "initialkey": "INITIALKEY",
+    "camelot": "CAMELOT",
+    "genres": "GENRES",
+    "album_type": "ALBUM_TYPE",
+    "explicit": "EXPLICIT",
+    "playcount": "PLAYCOUNT",
+    "added_at": "ADDED_AT",
+    "added_by": "ADDED_BY",
+    "spotify_id": "SPOTIFY_ID",
+    "spotify_album_id": "SPOTIFY_ALBUM_ID",
+    "spotify_album_url": "SPOTIFY_ALBUM_URL",
+    "source_provider": "SOURCE_PROVIDER",
+    "upc": "UPC",
+}
+
+
+def _m4a_tags_flat(audio):
+    """Read MP4/M4A tags into the same canonical names used for FLAC/Opus."""
+    grouped = {}
+
+    def add(key, value):
+        if value is None:
+            return
+        val = str(value).strip()
+        if not val:
+            return
+        grouped.setdefault(key, []).append(val)
+
+    tmpo = []
+    for key, vals in (audio.tags or {}).items():
+        if key == "covr":
+            continue
+        if key.startswith("----:"):
+            name = key.split(":")[-1].lower()
+            canon = M4A_FREEFORM_TO_CANON.get(name, name)
+            for v in vals:
+                s = (
+                    bytes(v).decode("utf-8", "replace")
+                    if isinstance(v, (bytes, bytearray))
+                    else str(v)
+                )
+                add(canon, s)
+        elif key in ("trkn", "disk"):
+            number_key = "tracknumber" if key == "trkn" else "discnumber"
+            total_key = "tracktotal" if key == "trkn" else "disctotal"
+            for pair in vals:
+                try:
+                    number, total = int(pair[0]), int(pair[1])
+                except (TypeError, ValueError, IndexError):
+                    continue
+                if number:
+                    add(number_key, number)
+                if total:
+                    add(total_key, total)
+        elif key == "tmpo":
+            tmpo = [str(int(v)) for v in vals if v]
+        elif key == "rtng":
+            for v in vals:
+                add("itunesadvisory", v)
+        elif key == "©ART":
+            for v in vals:
+                for part in str(v).split(";"):
+                    add("artist", part.strip())
+        elif key in M4A_ATOM_TO_CANON:
+            for v in vals:
+                add(M4A_ATOM_TO_CANON[key], v)
+        else:
+            for v in vals:
+                add(str(key).lower(), v)
+    if "bpm" not in grouped and tmpo:
+        grouped["bpm"] = tmpo
+    return {k: (v[0] if len(v) == 1 else v) for k, v in sorted(grouped.items())}
+
+
+def _m4a_picture_info(audio):
+    covers = (audio.tags or {}).get("covr") or []
+    if not covers:
+        return None
+    cover = covers[0]
+    data = bytes(cover)
+    image_format = getattr(cover, "imageformat", None)
+    mime = "image/png" if image_format == MP4Cover.FORMAT_PNG else "image/jpeg"
+    width, height = image_dimensions(data)
+    return {
+        "mime": mime,
+        "width": width,
+        "height": height,
+        "size_bytes": len(data),
+        "picture_type": 3,
+        "description": "Cover",
+    }
+
+
 def read_audio(path: Path):
-    """Read tags, embedded cover and audio info from a FLAC or Ogg Opus file."""
+    """Read tags, embedded cover and audio info from a FLAC, Opus or M4A file."""
     ext = path.suffix.lower().lstrip(".")
     tags = {}
     pic_info = None
-    if ext == "opus":
+    if ext in ("m4a", "mp4"):
+        audio = MP4(str(path))
+        info = audio.info
+        length = float(info.length)
+        channels = int(info.channels)
+        sample_rate = int(info.sample_rate)
+        bits_per_sample = None
+        audio_md5_hex = None
+        for k, v in _m4a_tags_flat(audio).items():
+            tags[k.lower()] = v if isinstance(v, list) else [str(v)]
+        pic_info = _m4a_picture_info(audio)
+    elif ext == "opus":
         audio = OggOpus(str(path))
         info = audio.info
         length = float(info.length)
@@ -2722,8 +2880,29 @@ def build_archive(
 # Download + retries
 # ---------------------------------------------------------------------------
 
-AUDIO_FORMATS = ("flac", "opus")
-FORMAT_LABEL = {"flac": "FLAC", "opus": "Opus"}
+AUDIO_FORMATS = ("flac", "opus", "aac")
+ARCHIVE_FORMATS = ("flac", "opus", "aac")
+FORMAT_LABEL = {"flac": "FLAC", "opus": "Opus", "aac": "AAC (M4A)"}
+# Audio format -> file extension. "aac" downloads true lossless FLAC through
+# the Flacora pipeline and transcodes it to AAC in an .m4a container.
+FORMAT_EXT = {"flac": "flac", "opus": "opus", "aac": "m4a"}
+AAC_BITRATE = "256k"
+AAC_SAMPLE_RATE_CAP = 48000  # Hi-Res 96 kHz sources are resampled to 48 kHz
+
+
+def canonical_format(value) -> str | None:
+    """Normalize a format name ("aac", "m4a", "AAC (M4A)", ...) to a format key."""
+    v = str(value or "").strip().lower()
+    if v in ARCHIVE_FORMATS:
+        return v
+    if v in ("m4a", "mp4", "aac (m4a)", "aac/m4a"):
+        return "aac"
+    return None
+
+
+def audio_ext(fmt: str) -> str:
+    """File extension used on disk for an audio format key."""
+    return FORMAT_EXT.get(fmt, fmt)
 
 
 def detect_archive_format(dest: Path):
@@ -2733,16 +2912,15 @@ def detect_archive_format(dest: Path):
     marker = dest / ".spotify-save.json"
     if marker.exists():
         try:
-            fmt = str(json.loads(marker.read_text(encoding="utf-8")).get("format") or "").lower()
-            if fmt in AUDIO_FORMATS:
+            fmt = canonical_format(json.loads(marker.read_text(encoding="utf-8")).get("format"))
+            if fmt:
                 return fmt
         except Exception:
             pass
-    counts = {fmt: len(list(dest.glob(f"*.{fmt}"))) for fmt in AUDIO_FORMATS}
-    if counts["flac"] and not counts["opus"]:
-        return "flac"
-    if counts["opus"] and not counts["flac"]:
-        return "opus"
+    counts = {fmt: len(list(dest.glob(f"*.{audio_ext(fmt)}"))) for fmt in ARCHIVE_FORMATS}
+    present = [fmt for fmt in ARCHIVE_FORMATS if counts[fmt]]
+    if len(present) == 1:
+        return present[0]
     for name in ("playlist.json", "album.json", "artist.json", "track.json"):
         meta_file = dest / name
         if not meta_file.exists():
@@ -2757,8 +2935,8 @@ def detect_archive_format(dest: Path):
                 or d.get("track")
                 or {}
             )
-            of = str((block.get("audio") or {}).get("output_format") or "").lower()
-            if of in AUDIO_FORMATS:
+            of = canonical_format((block.get("audio") or {}).get("output_format"))
+            if of:
                 return of
         except Exception:
             pass
@@ -2769,7 +2947,7 @@ def saved_positions(dest: Path, fmt: str = "flac"):
     have = set()
     if not dest.exists():
         return have
-    for p in dest.glob(f"*.{fmt}"):
+    for p in dest.glob(f"*.{audio_ext(fmt)}"):
         m = re.match(r"^(\d+)\s+-", p.name)
         if m:
             have.add(int(m.group(1)))
@@ -3223,11 +3401,208 @@ def _resolve_tidal_url(
     return tidal_url
 
 
-def _flacora_track_filename(position: int, digits: int, artist: str, title: str) -> str:
+def _probe_audio(path: Path):
+    """Return codec/sample rate/channels/duration of the first audio stream, or None."""
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "a:0",
+        "-show_entries",
+        "stream=codec_name,sample_rate,channels:format=duration",
+        "-of",
+        "json",
+        str(path),
+    ]
+    try:
+        r = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120
+        )
+        if r.returncode != 0:
+            return None
+        data = json.loads(r.stdout or "{}")
+        streams = data.get("streams") or []
+        if not streams:
+            return None
+        return {
+            "codec": str(streams[0].get("codec_name") or "").lower(),
+            "sample_rate": int(streams[0].get("sample_rate") or 0),
+            "channels": int(streams[0].get("channels") or 0),
+            "duration": float((data.get("format") or {}).get("duration") or 0.0),
+        }
+    except Exception:
+        return None
+
+
+def _transcode_flac_to_m4a(src: Path, target: Path, src_info: dict | None = None) -> dict:
+    """Transcode FLAC `src` to AAC (AAC_BITRATE) in an .m4a container at `target`.
+
+    Returns the ffprobe info of the produced file. Raises RuntimeError when
+    ffmpeg fails, or when the output is not AAC or its duration does not match
+    the source FLAC.
+    """
+    if src_info is None:
+        src_info = _probe_audio(src) or {}
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y",
+        "-i",
+        str(src),
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-map_metadata",
+        "-1",
+        "-c:a",
+        "aac",
+        "-b:a",
+        AAC_BITRATE,
+    ]
+    if int(src_info.get("sample_rate") or 0) > AAC_SAMPLE_RATE_CAP:
+        cmd += ["-ar", str(AAC_SAMPLE_RATE_CAP)]
+    if int(src_info.get("channels") or 0) > 2:
+        cmd += ["-ac", "2"]
+    cmd += ["-movflags", "+faststart", "-f", "ipod", str(target)]
+    try:
+        r = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            timeout=900,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"ffmpeg timed out transcoding {src.name}") from exc
+    except OSError as exc:
+        raise RuntimeError(f"could not run ffmpeg: {exc}") from exc
+    if r.returncode != 0 or not target.exists() or target.stat().st_size == 0:
+        tail = (r.stderr or "").strip()[-300:]
+        raise RuntimeError(f"ffmpeg failed transcoding {src.name}: {tail}")
+    out = _probe_audio(target)
+    if not out or out.get("codec") != "aac":
+        raise RuntimeError(f"transcoded file is not an AAC stream: {target.name}")
+    src_dur = float(src_info.get("duration") or 0.0)
+    tolerance = max(1.5, src_dur * 0.02)
+    if src_dur > 0 and abs(float(out.get("duration") or 0.0) - src_dur) > tolerance:
+        raise RuntimeError(
+            f"duration mismatch converting {src.name}: FLAC {src_dur:.1f}s vs "
+            f"AAC {float(out.get('duration') or 0.0):.1f}s"
+        )
+    return out
+
+
+def _flac_to_m4a(src: Path, target: Path, track: dict, cover: bytes | None) -> dict:
+    """Convert a FLAC file to a tagged AAC .m4a at `target` (the FLAC is untouched).
+
+    Codec and duration are verified before tagging and again after, so callers
+    may delete the source FLAC once this returns.
+    """
+    src_info = _probe_audio(src)
+    info = _transcode_flac_to_m4a(src, target, src_info)
+    _write_audio_metadata(target, track, "aac", cover)
+    final = _probe_audio(target)
+    if not final or final.get("codec") != "aac":
+        raise RuntimeError(f"tagged file is not a readable AAC stream: {target.name}")
+    src_dur = float((src_info or {}).get("duration") or 0.0)
+    if src_dur > 0 and abs(float(final.get("duration") or 0.0) - src_dur) > max(1.5, src_dur * 0.02):
+        raise RuntimeError(f"duration changed while tagging {target.name}")
+    return info
+
+
+def _vorbis_comments(path: Path) -> dict:
+    """Return a FLAC file's Vorbis comments as {lowercase key: [values]}."""
+    out = {}
+    try:
+        audio = FLAC(str(path))
+    except Exception:
+        return out
+    for k, vals in (audio.tags or {}).items():
+        if isinstance(vals, str):
+            vals = [vals]
+        out[str(k).lower()] = [str(v) for v in vals]
+    return out
+
+
+def _convert_dest_flacs_to_m4a(meta: dict, dest: Path, workdir: Path) -> list:
+    """Convert position-prefixed FLACs left in `dest` (YouTube fallback output) to .m4a.
+
+    Used by --format aac after the opt-in lossy fallback. Each FLAC is removed
+    only after its .m4a passed codec and duration checks. Returns the list of
+    positions that could not be converted (their FLAC is kept).
+    """
+    flacs = []
+    for p in sorted(dest.glob("*.flac")):
+        m = re.match(r"^(d+)s+-", p.name)
+        if m and p.is_file():
+            flacs.append((int(m.group(1)), p))
+    if not flacs:
+        return []
+    tracks_by_pos = {
+        int(t["position"]): t for t in meta.get("tracks") or [] if not t.get("skip")
+    }
+    try:
+        fallback_cover = (workdir / "pl_cover.jpg").read_bytes()
+    except OSError:
+        fallback_cover = None
+    tmp_dir = workdir / "m4a_tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    print(
+        f"  Converting {len(flacs)} FLAC file(s) to AAC {AAC_BITRATE} .m4a ...",
+        flush=True,
+    )
+    failed = []
+    for pos, flac_path in flacs:
+        track = tracks_by_pos.get(pos) or {}
+        target = dest / (flac_path.stem + ".m4a")
+        tmp = tmp_dir / target.name
+        comments = _vorbis_comments(flac_path)
+        tag_track = dict(track)
+        # Keep what spotdl wrote into the FLAC (YouTube source URL in comment).
+        for key in ("comment", "title", "album", "genre", "date", "copyright", "composer", "lyrics"):
+            vals = comments.get(key)
+            if vals and vals[0]:
+                tag_track[key] = vals[0]
+        if comments.get("artist") and not tag_track.get("artists"):
+            tag_track["artists"] = comments["artist"]
+        if comments.get("albumartist"):
+            tag_track["album_artist"] = comments["albumartist"][0]
+        cover = _download_track_cover(track) or fallback_cover
+        try:
+            _flac_to_m4a(flac_path, tmp, tag_track, cover)
+        except Exception as exc:
+            failed.append(pos)
+            print(
+                f"    pos {pos}: FLAC → M4A conversion failed ({exc}); keeping the FLAC",
+                flush=True,
+            )
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            continue
+        os.replace(tmp, target)
+        try:
+            flac_path.unlink()
+        except OSError as exc:
+            print(
+                f"    pos {pos}: converted to {target.name}, but could not remove "
+                f"{flac_path.name}: {exc}",
+                flush=True,
+            )
+    return failed
+
+
+def _flacora_track_filename(position: int, digits: int, artist: str, title: str, ext: str = "flac") -> str:
     artist = sanitize_component(artist or "Unknown Artist", 140)
     title = sanitize_component(title or "Untitled", 140)
     prefix = f"{int(position):0{digits}d} - "
-    suffix = ".flac"
+    suffix = f".{ext.lstrip('.')}"
     max_bytes = 240 - len(prefix.encode("utf-8")) - len(suffix.encode("utf-8"))
     stem = f"{artist} - {title}"
     while len(stem.encode("utf-8")) > max_bytes and len(title) > 1:
@@ -3305,6 +3680,7 @@ def _flacora_download_one(
     quality: str,
     fallback: str,
     nereus: Path | None,
+    out_fmt: str = "flac",
 ):
     pos = int(track["position"])
     title = track.get("title") or "Untitled"
@@ -3430,9 +3806,18 @@ def _flacora_download_one(
         tag_track["comment"] = source_url
         tag_track["youtube_url"] = None
         tag_track["download_url"] = None
-        _write_audio_metadata(src, tag_track, "flac", cover)
-        target = dest / _flacora_track_filename(pos, digits, artist, title)
-        os.replace(src, target)
+        if out_fmt == "aac":
+            # Transcode the tagged lossless FLAC in staging and only move the
+            # AAC .m4a into the archive: a FLAC never lands in an aac archive.
+            target = dest / _flacora_track_filename(pos, digits, artist, title, "m4a")
+            converted = staging / "m4a" / target.name
+            converted.parent.mkdir(parents=True, exist_ok=True)
+            _flac_to_m4a(src, converted, tag_track, cover)
+            os.replace(converted, target)
+        else:
+            _write_audio_metadata(src, tag_track, "flac", cover)
+            target = dest / _flacora_track_filename(pos, digits, artist, title)
+            os.replace(src, target)
         quality_text = ""
         for ev in _flacora_events(output):
             if ev.get("event") == "quality" and ev.get("text"):
@@ -3472,6 +3857,7 @@ def _flacora_download_batch(
     cache: dict,
     cache_lock: threading.Lock,
     cache_path: Path,
+    out_fmt: str = "flac",
 ):
     if not tracks:
         return None
@@ -3496,9 +3882,12 @@ def _flacora_download_batch(
     chain = " -> ".join(
         FLACORA_PROVIDER_LABELS.get(name, name) for name in available_providers
     )
+    fmt_note = (
+        f", transcoding FLAC -> AAC {AAC_BITRATE} .m4a" if out_fmt == "aac" else ""
+    )
     print(
-        f"  Flacora true lossless ({chain}; Nereus quality={quality}, fallback={fallback}) "
-        f"downloading {len(tracks)} track(s) with threads={workers} ...",
+        f"  Flacora true lossless ({chain}; Nereus quality={quality}, fallback={fallback})"
+        f"{fmt_note} downloading {len(tracks)} track(s) with threads={workers} ...",
         flush=True,
     )
     with log_file.open("w", encoding="utf-8") as lf, ThreadPoolExecutor(
@@ -3517,6 +3906,7 @@ def _flacora_download_batch(
                 quality,
                 fallback,
                 nereus,
+                out_fmt,
             ): t
             for t in tracks
         }
@@ -3540,6 +3930,8 @@ def _flacora_download_batch(
                     print(f"    [{pos:0{digits}d}] {line}", flush=True)
             if res.get("ok"):
                 q = res.get("quality") or "FLAC"
+                if out_fmt == "aac":
+                    q = f"{q} -> AAC {AAC_BITRATE}"
                 provider_label = res.get("provider_label") or "Flacora"
                 source_url = res.get("source_url") or res.get("tidal_url") or ""
                 print(
@@ -3560,7 +3952,11 @@ def _download_all_flacora(
     verbose: bool,
     retries: bool,
     allow_lossy_fallback: bool = False,
+    fmt: str = "flac",
 ):
+    """Lossless pipeline. fmt="flac" keeps the FLAC; fmt="aac" transcodes each
+    downloaded FLAC to AAC in .m4a (streamed through staging) so only .m4a
+    files ever reach the archive."""
     cache_path = workdir / "flacora_tidal_links.json"
     cache = {}
     try:
@@ -3574,7 +3970,7 @@ def _download_all_flacora(
         int(t["position"]): t for t in meta.get("tracks", []) if not t.get("skip")
     }
     by_song = {int(s["list_position"]): s for s in songs}
-    missing = get_missing(meta, dest, "flac")
+    missing = get_missing(meta, dest, fmt)
 
     if missing:
         print(f"  Downloading {len(missing)} track(s) with threads={threads} ...", flush=True)
@@ -3584,11 +3980,12 @@ def _download_all_flacora(
             if int(t["position"]) in by_pos
         ]
         log_file = _flacora_download_batch(
-            meta, sub, dest, workdir, "initial", threads, verbose, cache, cache_lock, cache_path
+            meta, sub, dest, workdir, "initial", threads, verbose, cache, cache_lock, cache_path,
+            out_fmt=fmt,
         )
         if log_file:
             print(f"  initial pass log: {log_file}", flush=True)
-        missing = _progress(meta, dest, "initial pass", "flac")
+        missing = _progress(meta, dest, "initial pass", fmt)
     else:
         print("  All tracks already present; nothing to download.", flush=True)
 
@@ -3604,18 +4001,19 @@ def _download_all_flacora(
                 flush=True,
             )
             time.sleep(min(3 * idx, 6))
-            current_missing = get_missing(meta, dest, "flac")
+            current_missing = get_missing(meta, dest, fmt)
             sub = [
                 by_pos[int(t["position"])]
                 for t in current_missing
                 if int(t["position"]) in by_pos
             ]
             log_file = _flacora_download_batch(
-                meta, sub, dest, workdir, f"retry{idx}", th, verbose, cache, cache_lock, cache_path
+                meta, sub, dest, workdir, f"retry{idx}", th, verbose, cache, cache_lock, cache_path,
+                out_fmt=fmt,
             )
             if log_file:
                 print(f"  retry{idx} pass log: {log_file}", flush=True)
-            missing = _progress(meta, dest, f"retry pass {idx}", "flac")
+            missing = _progress(meta, dest, f"retry pass {idx}", fmt)
             if len(missing) == before:
                 no_progress += 1
             else:
@@ -3627,9 +4025,11 @@ def _download_all_flacora(
     # ------------------------------------------------------------------
     # Opt-in fallback: tracks no lossless provider could deliver -> YouTube
     # Music via spotdl (lossy-sourced, re-encoded to FLAC). Disabled by
-    # default so FLAC archives are never silently degraded to lossy audio.
+    # default so lossless archives are never silently degraded to lossy audio.
+    # The fallback always writes FLAC first; --format aac converts those FLACs
+    # to AAC .m4a right after the fallback section below.
     # ------------------------------------------------------------------
-    missing = get_missing(meta, dest, "flac")
+    missing = get_missing(meta, dest, fmt)
     if missing and retries and not allow_lossy_fallback:
         print(
             f"  Leaving {len(missing)} track(s) missing: no lossless provider could "
@@ -3728,7 +4128,12 @@ def _download_all_flacora(
                     if not ok:
                         print(f"    pos {pos}: FAILED after 5 attempts", flush=True)
 
-    return get_missing(meta, dest, "flac")
+    if fmt == "aac":
+        # Fallback output is FLAC on disk; turn it into .m4a and drop the FLAC.
+        _convert_dest_flacs_to_m4a(meta, dest, workdir)
+        missing = _progress(meta, dest, "lossless fallback converted to AAC", fmt)
+
+    return get_missing(meta, dest, fmt)
 
 
 def run_spotdl(
@@ -4123,7 +4528,10 @@ def _has_essential_audio_tags(audio) -> bool:
         keys = {str(k).lower() for k in audio.keys()}
     except Exception:
         return False
-    return {"title", "artist", "album"}.issubset(keys)
+    has_title = bool(keys & {"title", "©nam"})
+    has_artist = bool(keys & {"artist", "©art"})
+    has_album = bool(keys & {"album", "©alb"})
+    return has_title and has_artist and has_album
 
 
 def _image_mime(data: bytes) -> str:
@@ -4155,7 +4563,37 @@ def _download_track_cover(track):
     return None
 
 
-def _write_audio_metadata(path: Path, track: dict, fmt: str, cover_data: bytes | None):
+def _mode_label(mode) -> str:
+    text = str(mode or "").strip().lower()
+    if "min" in text:
+        return "minor"
+    if "maj" in text:
+        return "major"
+    return ""
+
+
+def _initial_key(key, mode) -> str:
+    """Short musical key tag: e.g. C major -> C, C minor -> Cm."""
+    key = str(key or "").strip()
+    if not key:
+        return ""
+    return f"{key}m" if _mode_label(mode) == "minor" else key
+
+
+def _fmt_bpm(value) -> str:
+    if value in (None, ""):
+        return ""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return ""
+    if number <= 0:
+        return ""
+    return f"{number:.2f}".rstrip("0").rstrip(".")
+
+
+def _build_audio_tags(track: dict) -> dict:
+    """Canonical tag dict (Vorbis-style names) shared by FLAC/Opus and M4A."""
     date = str(track.get("date") or track.get("release_date") or "")
     if len(date) == 4:
         date = f"{date}-01-01"
@@ -4165,7 +4603,7 @@ def _write_audio_metadata(path: Path, track: dict, fmt: str, cover_data: bytes |
     primary = track.get("primary_artist") or (artists[0] if artists else "")
     if not artists and primary:
         artists = [str(primary)]
-    genres = [g for g in (track.get("genres") or []) if g]
+    genres = [str(g) for g in (track.get("genres") or []) if g]
     comment = (
         track.get("youtube_url")
         or track.get("download_url")
@@ -4191,6 +4629,63 @@ def _write_audio_metadata(path: Path, track: dict, fmt: str, cover_data: bytes |
     }
     if comment:
         tags["comment"] = [str(comment)]
+
+    # Richer fields collected by spotify-save (BPM/key/label/playlist stats etc.).
+    extra = {
+        "genres": "; ".join(genres),
+        "bpm": _fmt_bpm(
+            track.get("bpm") if track.get("bpm") is not None else track.get("bpm_spotify")
+        ),
+        "initialkey": _initial_key(
+            track.get("key") or track.get("key_spotify"),
+            track.get("key_mode") or track.get("key_mode_spotify"),
+        ),
+        "camelot": str(track.get("camelot") or track.get("camelot_spotify") or ""),
+        "album_type": str(
+            track.get("album_type") or track.get("album_type_spotify") or ""
+        ).lower(),
+        "playcount": str(track.get("playcount") or ""),
+        "added_at": str(track.get("added_at") or ""),
+        "added_by": str(track.get("added_by") or ""),
+        "copyright": str(track.get("copyright") or ""),
+        "composer": str(track.get("composer") or ""),
+        "upc": str(track.get("upc") or ""),
+    }
+    explicit = track.get("explicit")
+    if isinstance(explicit, bool):
+        extra["explicit"] = "true" if explicit else "false"
+    elif explicit not in (None, ""):
+        extra["explicit"] = str(explicit)
+
+    spotify_id = str(track.get("spotify_id") or "")
+    if not spotify_id:
+        uri = str(track.get("uri") or track.get("spotify_uri") or "")
+        if uri.startswith("spotify:track:"):
+            spotify_id = uri.split(":")[-1]
+    album_id = str(track.get("album_id") or track.get("spotify_album_id") or "")
+    if not album_id:
+        album_uri = str(track.get("album_uri") or "")
+        if album_uri.startswith("spotify:album:"):
+            album_id = album_uri.split(":")[-1]
+    album_url = str(track.get("spotify_album_url") or "")
+    if not album_url and album_id:
+        album_url = f"https://open.spotify.com/album/{album_id}"
+    extra.update(
+        {
+            "spotify_id": spotify_id,
+            "spotify_album_id": album_id,
+            "spotify_album_url": album_url,
+            "source_provider": _source_provider(comment) if comment else "",
+        }
+    )
+    for key, value in extra.items():
+        if value:
+            tags[key] = [value]
+    return tags
+
+
+def _write_audio_metadata(path: Path, track: dict, fmt: str, cover_data: bytes | None):
+    tags = _build_audio_tags(track)
     picture = None
     if cover_data:
         picture = Picture()
@@ -4201,6 +4696,7 @@ def _write_audio_metadata(path: Path, track: dict, fmt: str, cover_data: bytes |
     if fmt == "opus":
         audio = OggOpus(str(path))
         encoder = audio.tags.get("encoder") if audio.tags else None
+        old_pictures = list(audio.tags.get("metadata_block_picture") or []) if audio.tags else []
         if audio.tags is None:
             audio.add_tags()
         audio.clear()
@@ -4214,12 +4710,113 @@ def _write_audio_metadata(path: Path, track: dict, fmt: str, cover_data: bytes |
             audio.tags["metadata_block_picture"] = [
                 base64.b64encode(picture.write()).decode("ascii")
             ]
+        elif old_pictures:
+            audio.tags["metadata_block_picture"] = old_pictures
+        audio.save()
+    elif fmt in ("m4a", "mp4"):
+        audio = MP4(str(path))
+        old = audio.tags
+        old_encoder = list(old.get("©too") or []) if old else []
+        old_lyrics = list(old.get("©lyr") or []) if old else []
+        old_cover = list(old.get("covr") or []) if old else []
+        if audio.tags is not None:
+            audio.delete()
+        if audio.tags is None:
+            audio.add_tags()
+        mt = audio.tags
+
+        def first(key):
+            vals = tags.get(key) or []
+            return str(vals[0]) if vals else ""
+
+        def multi(key):
+            return [str(v) for v in (tags.get(key) or []) if str(v)]
+
+        title = first("title")
+        if title:
+            mt["©nam"] = [title]
+        artists = multi("artist")
+        if artists:
+            mt["©ART"] = ["; ".join(artists)]
+        album_artist = first("albumartist")
+        if album_artist:
+            mt["aART"] = [album_artist]
+        album = first("album")
+        if album:
+            mt["©alb"] = [album]
+        date = first("date")
+        if date:
+            mt["©day"] = [date]
+        genre = first("genre")
+        if genre:
+            mt["©gen"] = [genre]
+        comment = first("comment")
+        if comment:
+            mt["©cmt"] = [comment]
+        try:
+            track_no = int(first("tracknumber") or 1)
+        except ValueError:
+            track_no = 1
+        try:
+            track_total = int(first("tracktotal") or 0)
+        except ValueError:
+            track_total = 0
+        mt["trkn"] = [(track_no, track_total)]
+        try:
+            disc_no = int(first("discnumber") or 1)
+        except ValueError:
+            disc_no = 1
+        try:
+            disc_total = int(first("disctotal") or 0)
+        except ValueError:
+            disc_total = 0
+        mt["disk"] = [(disc_no, disc_total)]
+        bpm_text = first("bpm")
+        if bpm_text:
+            try:
+                mt["tmpo"] = [max(0, min(65535, int(round(float(bpm_text)))))]
+            except (TypeError, ValueError):
+                pass
+        explicit_text = first("explicit").lower()
+        if explicit_text in ("true", "1", "yes"):
+            mt["rtng"] = [1]
+        elif explicit_text in ("false", "0", "no"):
+            mt["rtng"] = [0]
+        copyright_text = first("copyright")
+        if copyright_text:
+            mt["cprt"] = [copyright_text]
+        if old_encoder:
+            mt["©too"] = old_encoder
+        lyrics_text = first("lyrics")
+        if lyrics_text:
+            mt["©lyr"] = [lyrics_text]
+        elif old_lyrics:
+            mt["©lyr"] = old_lyrics
+        composer = first("composer")
+        if composer:
+            mt["©wrt"] = [composer]
+        if cover_data:
+            cover_fmt = (
+                MP4Cover.FORMAT_PNG
+                if _image_mime(cover_data) == "image/png"
+                else MP4Cover.FORMAT_JPEG
+            )
+            mt["covr"] = [MP4Cover(cover_data, imageformat=cover_fmt)]
+        elif old_cover:
+            mt["covr"] = old_cover
+        for source_key, atom_name in M4A_FREEFORM_MAP.items():
+            value = "; ".join(multi(source_key)).strip()
+            if value:
+                mt[f"----:com.apple.iTunes:{atom_name}"] = [
+                    MP4FreeForm(value.encode("utf-8"))
+                ]
         audio.save()
     else:
         audio = FLAC(str(path))
         encoder = audio.tags.get("encoder") if audio.tags else None
         audio.clear()
-        audio.clear_pictures()
+        if picture is not None:
+            audio.clear_pictures()
         if encoder:
             audio["encoder"] = encoder
         for key, values in tags.items():
@@ -4252,7 +4849,12 @@ def _backfill_missing_audio_metadata(
         if not p:
             continue
         try:
-            audio = OggOpus(str(p)) if fmt == "opus" else FLAC(str(p))
+            if fmt == "opus":
+                audio = OggOpus(str(p))
+            elif fmt in ("m4a", "mp4"):
+                audio = MP4(str(p))
+            else:
+                audio = FLAC(str(p))
             if _has_essential_audio_tags(audio):
                 continue
         except Exception:
@@ -4630,6 +5232,64 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
             "source_providers": dict(provider_counts),
             "all_true_lossless": False,
         }
+    elif fmt == "m4a":
+        m4a_parts = []
+        if provider_counts.get("tidal"):
+            m4a_parts.append(
+                f"Tidal ({_count_phrase(provider_counts['tidal'])}) via Flacora "
+                "Nereus/Triton"
+            )
+        if provider_counts.get("deezer"):
+            m4a_parts.append(
+                f"Deezer ({_count_phrase(provider_counts['deezer'])}) via Flacora Hades"
+            )
+        if lossy_tracks:
+            m4a_parts.append(
+                f"YouTube Music ({_count_phrase(lossy_tracks)}) via spotdl — "
+                "lossy-sourced FLAC re-encode"
+            )
+        if unknown_tracks:
+            m4a_parts.append(
+                f"{_count_phrase(unknown_tracks)} with an unknown/unrecognised source URL"
+            )
+        m4a_source_summary = "; ".join(m4a_parts) or "no audio source URLs found"
+        m4a_orig_true_lossless = lossy_tracks == 0 and unknown_tracks == 0
+        m4a_source = f"Original audio source: {m4a_source_summary}"
+        if m4a_orig_true_lossless:
+            m4a_source += " — true lossless FLAC downloaded via Flacora"
+        m4a_source += (
+            "; converted from FLAC to AAC in an MP4/M4A container with flac2m4a.sh "
+            "(ffmpeg AAC encoder, 256 kbps target bitrate)"
+        )
+        audio_block = {
+            "output_format": "M4A",
+            "codec": "AAC",
+            "container": "MP4",
+            "sample_rate_hz": sample_rates.most_common(1)[0][0] if sample_rates else None,
+            "bits_per_sample": None,
+            "channels": channels_c.most_common(1)[0][0] if channels_c else None,
+            "average_file_bitrate_kbps": (
+                round(total_bytes * 8 / total_dur / 1000, 1) if total_dur else None
+            ),
+            "source": m4a_source,
+            "note": (
+                "The files in this archive are no longer FLAC: they were converted from "
+                "the original FLAC downloads to AAC at the 256 kbps target bitrate in an "
+                "MP4/M4A container with flac2m4a.sh (ffmpeg), and the FLAC files were "
+                "removed after verification. M4A carries decoded 16-bit AAC frames, so "
+                "bits_per_sample is null; sample rates and channels are preserved from "
+                "the original FLACs. This is a lossy transcode of the original downloads."
+            ),
+            "source_providers": dict(provider_counts),
+            "all_true_lossless": False,
+            "conversion": {
+                "from": "FLAC",
+                "to": "AAC",
+                "container": "M4A",
+                "bitrate": "256k",
+                "tool": "flac2m4a.sh (ffmpeg AAC encoder)",
+            },
+        }
     else:
         flac_parts = []
         if provider_counts.get("tidal"):
@@ -4700,7 +5360,7 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
             "source_providers": dict(provider_counts),
             "all_true_lossless": all_true_lossless,
         }
-    if fmt == "flac":
+    if fmt in ("flac", "m4a"):
         present_providers = [
             key
             for key in ("tidal", "deezer", "youtube", "other", "unknown")
@@ -4713,7 +5373,19 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
             )
         else:
             source_url_label = "source URL"
-        if all_true_lossless:
+        if fmt == "m4a":
+            orig_desc = (
+                "original true lossless FLAC downloads"
+                if m4a_orig_true_lossless
+                else "original FLAC downloads"
+            )
+            audio_source_desc = (
+                f"Flacora lossless extensions ({m4a_source_summary}): {orig_desc}; "
+                "files converted to AAC 256 kbps M4A with flac2m4a.sh and metadata "
+                "embedded as standard + freeform MP4/iTunes atoms (source URL embedded "
+                "in comment tag)"
+            )
+        elif all_true_lossless:
             audio_source_desc = (
                 f"Flacora lossless extensions ({flac_source_summary}): true lossless "
                 "FLAC at the highest available quality, and source URL (embedded in "
@@ -5031,6 +5703,20 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
 - Opus stores the source stream directly, so there is no second-generation lossy encode and files are ~6–7× smaller than FLAC. The underlying YouTube Music stream itself remains lossy (~130–160 kbps).
 - Higher-quality authenticated streams — YouTube Premium Opus (~981 kbps) or Spotify Premium 256 kbps AAC — require account cookies, which were not available.
 """
+    elif fmt == "m4a":
+        avg_kbps = round(total_bytes * 8 / total_dur / 1000, 1) if total_dur else None
+        avg_kbps_txt = f"{avg_kbps:g} kbps" if avg_kbps else "n/a"
+        if m4a_orig_true_lossless:
+            orig_desc = "original **true lossless FLAC** via Flacora"
+        else:
+            orig_desc = f"original FLAC downloads ({m4a_source_summary})"
+        audio_section = f"""## Audio format & quality
+
+- Files are **MP4 / M4A** containing **AAC LC** audio (lossy transcode, {ch_desc}); sample rates: {sr_desc}.
+- Current encode: AAC stream at the 256 kbps target bitrate (`flac2m4a.sh` / ffmpeg); observed average file bitrate including embedded artwork: {avg_kbps_txt}.
+- Original source: {m4a_source_summary} — {orig_desc}. Converted from FLAC to M4A with `flac2m4a.sh`; each FLAC was removed only after its M4A passed codec/duration verification.
+- This is a lossy transcode of the original lossless downloads. M4A/AAC has no meaningful bit depth (`bits_per_sample` is null in `{stem}.json`); sample rates and channel counts are preserved from the original FLACs.
+"""
     else:
         if all_true_lossless:
             if provider_counts.get("tidal") and provider_counts.get("deezer"):
@@ -5075,14 +5761,39 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
     else:
         spotify_extra = ", playcount"
         spotify_cover_desc = "Spotify album cover"
+    if fmt in ("flac", "opus"):
+        label_tag_desc = "`encodedby` tag"
+        embedded_tag_line = (
+            f"- Embedded Vorbis tags per {fmt_label} file: `title`, `artist` (all artists), "
+            "`albumartist`, `album`, `date`, `genre`, `genres` (all genres), `tracknumber`, "
+            "`tracktotal`, `discnumber`, `disctotal`, `isrc`, `encodedby` (record label), "
+            "`woas` (Spotify track URL), `bpm`, `initialkey` (e.g. `Cm`), `camelot`, "
+            "`album_type`, `explicit`, `playcount`, `added_at`, `added_by`, `spotify_id`, "
+            "`spotify_album_id`, `spotify_album_url`, `source_provider`, "
+            f"`comment` ({source_url_label}), `copyright` (when available), plus embedded JPEG cover art."
+        )
+    else:
+        label_tag_desc = "`LABEL` freeform atom"
+        embedded_tag_line = (
+            "- Embedded tags per M4A file: standard iTunes atoms `©nam` (title), `©ART` "
+            "(all artists), `aART` (album artist), `©alb` (album), `©day` (release date), "
+            "`©gen` (primary genre), `©cmt` (source URL), `trkn` (track number + total), "
+            "`disk` (disc number + total), `tmpo` (BPM), `rtng` (explicit rating), `cprt` "
+            "(copyright, when available), `©too` (encoder), `covr` (JPEG cover art); plus "
+            "iTunes freeform atoms `----:com.apple.iTunes:*` for `ISRC`, `LABEL` (record "
+            "label), `WOAS` (Spotify track URL), `BPM` (exact), `INITIALKEY` (e.g. `Cm`), "
+            "`CAMELOT`, `GENRES` (all genres), `ALBUM_TYPE`, `EXPLICIT`, `PLAYCOUNT`, "
+            "`ADDED_AT`, `ADDED_BY`, `SPOTIFY_ID`, `SPOTIFY_ALBUM_ID`, `SPOTIFY_ALBUM_URL`, "
+            "`SOURCE_PROVIDER`."
+        )
     metadata_section = f"""## Metadata
 
 - **Spotify** (partner GraphQL API via public web-player token): title, artists, album, track/disc numbers, release date, duration, explicit flag{spotify_extra}, {spotify_cover_desc}.
-- **Deezer API**: ISRC, record label (`encodedby` tag), genre, album track totals, artwork.
+- **Deezer API**: ISRC, record label ({label_tag_desc}), genre, album track totals, artwork.
 - **iTunes Search API**: genre and high-resolution artwork where matched.
 - Per-track embedded cover art: {total_art} track{'s' if total_art != 1 else ''} — {cov_desc}.
-- Embedded Vorbis tags per {fmt_label} file: `title`, `artist` (all artists), `albumartist`, `album`, `date`, `genre`, `tracknumber`, `tracktotal`, `discnumber`, `disctotal`, `isrc`, `encodedby` (label), `woas` (Spotify track URL), `comment` ({source_url_label}), plus embedded JPEG cover art.
-- Exact per-file details (SHA-256, MD5, audio MD5, durations, sample rate, cover dimensions, source URLs) are in `{stem}.json`.
+{embedded_tag_line}
+- Exact per-file details (SHA-256, MD5, audio MD5 where available, durations, sample rate, cover dimensions, source URLs) are in `{stem}.json`.
 """
 
     if kind == "playlist":
@@ -5145,7 +5856,7 @@ Saved from Spotify playlist **{meta['name']}** (owner: {meta.get('owner')}).
 
 | File | Description |
 | --- | --- |
-| `NNN - Artist - Title.{fmt}` | {saved_count} {fmt_label} tracks. `NNN` is the 1-based playlist position, zero-padded to {digits} digits (matches Spotify order{gap_note}). |
+| `{'N' * digits} - Artist - Title.{fmt}` | {saved_count} {fmt_label} tracks. `{'N' * digits}` is the 1-based playlist position, zero-padded to {digits} digits (matches Spotify order{gap_note}). |
 | `cover.jpg` | Official Spotify playlist cover ({cover_w}×{cover_h}; highest resolution served by Spotify for this playlist). |
 | `playlist.json` | Full structured metadata: playlist + every track (Spotify, Deezer and iTunes enrichment, embedded tags, file hashes, {source_url_label}, cover details). |
 | `playlist.csv` | Flat spreadsheet version of the track metadata (one row per playlist item). |
@@ -5330,7 +6041,7 @@ Saved from Spotify artist **{meta['name']}**.
 
 | File | Description |
 | --- | --- |
-| `NNN - Artist - Title.{fmt}` | {saved_count} {fmt_label} tracks. `NNN` is the 1-based position in chronological discography order (oldest release first, then disc/track order), zero-padded to {digits} digits. |
+| `{'N' * digits} - Artist - Title.{fmt}` | {saved_count} {fmt_label} tracks. `{'N' * digits}` is the 1-based position in chronological discography order (oldest release first, then disc/track order), zero-padded to {digits} digits. |
 | `cover.jpg` | {cover_line} |
 | `artist.json` | Full structured metadata: artist profile, biography, external links and discography release list, plus every track (Spotify, Deezer and iTunes enrichment, embedded tags, file hashes, {source_url_label}, cover details). |
 | `artist.csv` | Flat spreadsheet version of the track metadata (one row per artist discography track). |
@@ -5455,7 +6166,7 @@ def choose_dest(root: Path, name: str, kind: str, sid: str) -> Path:
     return root / f"{base} [{sid[:8]}]"
 
 
-ESTIMATE_KBPS = {"opus": 150, "flac": 970}  # empirical/typical bitrates
+ESTIMATE_KBPS = {"opus": 150, "flac": 970, "m4a": 256}  # empirical/typical bitrates
 
 
 def format_hms(seconds: float) -> str:

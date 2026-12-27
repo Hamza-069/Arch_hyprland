@@ -18,14 +18,14 @@ OFFICIAL_PACKAGES=(
   pyright lua-language-server ncdu impala gvfs gvfs-mtp gvfs-gphoto2
   gvfs-smb hyprshot hyprpicker neovim lsp-plugins lazygit luarocks lua51
   plasma-workspace kde-cli-tools btop eza imv tesseract tesseract-data-eng
-  grim slurp rofi-emoji wtype fastfetch bat bluetui cmatrix calf
+  grim slurp rofi-emoji wtype fastfetch bat bluetui calf
   mda.lv2 zam-plugins-lv2 x42-plugins-lv2 kio-admin kcolorchooser
-  github-cli yazi mpv audacity opencode wf-recorder
+  github-cli yazi mpv opencode wf-recorder
 )
 
 AUR_PACKAGES=(
   ttf-jetbrains-mono-nerd clipvault tree-sitter-cli qrc waybar-git localsend-bin
-  rofi-calc peaclock spotify spotify-adblock
+  rofi-calc peaclock
 )
 
 STEPS=(
