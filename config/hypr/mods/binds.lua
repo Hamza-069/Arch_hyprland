@@ -136,7 +136,7 @@ hl.bind(
 	{ locked = true, repeating = false }
 )
 -- Spotify controls
-hl.bind(mainMod .. " + SPACE", hl.dsp.exec_cmd("playerctl play-pause -a"))
+hl.bind(mainMod .. " + SPACE", hl.dsp.exec_cmd("playerctl -i firefox play-pause"))
 hl.bind(
 	mainMod .. " + XF86AudioRaiseVolume",
 	hl.dsp.exec_cmd("playerctl -p spotify next"),

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""spotify-save — save Spotify playlists, albums, artists or a single track as a tagged true-FLAC/Opus archive.
+"""spotify-save — save Spotify playlists, albums, artists or a single track as a tagged true-FLAC/AAC-M4A/Opus archive.
 
 One-file tool. On first run it bootstraps its own Python virtual environment
 under ~/.local/share/spotify-save/venv (requires network access to PyPI).
@@ -12,6 +12,9 @@ Pipeline:
   available quality, with Triton as a Tidal fallback and Hades as a Deezer
   lossless fallback) -> tagged FLAC with embedded cover -> cover.jpg,
   playlist/album/artist/track JSON + CSV + M3U8, README.md.
+  --format aac runs the same lossless FLAC pipeline and transcodes each FLAC to
+  AAC 256 kbps in an .m4a container (ffmpeg), tagging it as MP4/iTunes atoms
+  and removing the FLAC only after the .m4a passed codec/duration checks.
   --format opus keeps the legacy spotdl/yt-dlp YouTube Music path.
   FLAC mode never silently degrades to YouTube Music: lossy-sourced fallback
   is opt-in via --allow-youtube-fallback.
@@ -48,9 +51,9 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 
-HELP_TEXT = """spotify-save — save Spotify playlists, albums, artists and songs as tagged true-FLAC/Opus archives
+HELP_TEXT = """spotify-save — save Spotify playlists, albums, artists and songs as tagged true-FLAC/AAC-M4A/Opus archives
 
 Usage:
   spotify-save [options] URL [URL ...]
@@ -67,7 +70,8 @@ Each playlist is saved to <dest>/<Playlist Name>/, each album to
 <dest>/<Artist> - <Album Name>/, each artist to <dest>/<Artist Name>/ and
 each song to <dest>/<Artist> - <Title>/:
   NN - Artist - Title.flac ...   True lossless FLAC from Tidal/Deezer via Flacora
-                                  (default) or Opus (--format opus)
+                                  (default), AAC 256 kbps in .m4a (--format aac)
+                                  or Opus (--format opus)
   cover.jpg                      playlist/album cover, artist portrait or
                                   best-resolution track artwork
   playlist.json/csv/m3u8         (or album.json/csv/m3u8, artist.json/csv/m3u8,
@@ -80,11 +84,14 @@ Options:
                        (default: ~/.local/share/spotify-save)
   -t, --threads N      Concurrent downloads for the initial pass (default: 3)
       --format FMT     Audio format: flac (default; true lossless Tidal/Deezer
-                       via Flacora) or opus (legacy YouTube Music/spotdl)
+                       via Flacora), aac (alias m4a; the same true lossless FLAC
+                       transcoded to AAC 256 kbps in .m4a, FLAC removed after
+                       verification) or opus (legacy YouTube Music/spotdl)
       --allow-youtube-fallback
-                       In FLAC mode, allow remaining tracks to fall back to
-                       YouTube Music via spotdl (lossy-sourced FLAC, not true
-                       lossless). Off by default.
+                       In flac and aac modes, allow remaining tracks to fall
+                       back to YouTube Music via spotdl (lossy-sourced FLAC,
+                       converted to AAC in aac mode; not true lossless).
+                       Off by default.
   -y, --yes            Skip the download-size confirmation prompt (y/N)
       --metadata-only  Fetch and enrich metadata only; do not download audio
       --skip-itunes    Do not query the iTunes Search API
@@ -93,7 +100,7 @@ Options:
                        archives (default: collapse them to one copy)
       --no-retries     Skip retry passes after the initial download pass
       --server         Start a web page for submitting Spotify links from another device
-                       (FLAC or Opus can be chosen per link)
+                       (FLAC, AAC or Opus can be chosen per link)
       --host HOST      Server bind address (default: 0.0.0.0 with --server)
       --port PORT      Server port (default: 8765)
   -v, --verbose        Stream full Flacora/spotdl download output to the terminal
@@ -111,17 +118,25 @@ Notes:
     (using the enriched Deezer track ID / ISRC). No lossy source or lossy
     transcode is involved unless you explicitly opt in with
     --allow-youtube-fallback.
-  - --allow-youtube-fallback lets FLAC mode fall back to YouTube Music via
-    spotdl for tracks no lossless provider can deliver. Those files are
-    re-encoded lossy-sourced FLAC and are labelled as such in the archive
-    metadata/README.
+  - --format aac (alias --format m4a) downloads through the same true lossless
+    Flacora pipeline as --format flac, then transcodes each FLAC with ffmpeg
+    (AAC encoder, 256 kbps target) into an .m4a file tagged with the same
+    metadata and embedded cover. Sources above 48 kHz are resampled to 48 kHz.
+    The FLAC is deleted only after the .m4a passed codec and duration checks,
+    so an aac archive contains .m4a files only. AAC is lossy: it is a transcode
+    of the lossless download, labelled as such in the archive metadata/README.
+  - --allow-youtube-fallback lets flac and aac modes fall back to YouTube Music
+    via spotdl for tracks no lossless provider can deliver. Those files are
+    re-encoded lossy-sourced FLAC (converted to .m4a in aac mode) and are
+    labelled as such in the archive metadata/README.
   - --format opus opts into the legacy spotdl/yt-dlp YouTube Music path.
     Existing Opus files are left untouched when saving FLAC into the same
     folder; pass --format opus explicitly to resume an old Opus archive.
   - Existing files are skipped, so re-running a URL resumes an interrupted job.
-  - Before downloading, the estimated size is shown in GiB and you are asked
-    to confirm with y/N. Use --yes for scripts or non-interactive runs.
-  - Both formats carry the same full metadata, tags and embedded cover.
+  - Before downloading, the estimated audio size is shown (MiB or GiB, cover
+    art excluded) and you are asked to confirm with y/N. Use --yes for scripts
+    or non-interactive runs.
+  - All formats carry the same full metadata, tags and embedded cover.
   - An artist archive saves the artist's own Spotify discography (albums, EPs
     and singles) in chronological order; appears-on credits are not included.
     Duplicate recordings across singles/albums are collapsed to one copy by
@@ -2333,7 +2348,7 @@ def _prune_exact_audio_duplicates(meta: dict, dest: Path, fmt: str):
     if meta.get("kind") != "artist" or not meta.get("dedupe_artist", True):
         return []
     files_by_pos = {}
-    for p in sorted(dest.glob(f"*.{fmt}")):
+    for p in sorted(dest.glob(f"*.{audio_ext(fmt)}")):
         m = re.match(r"^(\d+)\s+-", p.name)
         if m:
             files_by_pos[int(m.group(1))] = p
@@ -2460,13 +2475,13 @@ def _prune_exact_audio_duplicates(meta: dict, dest: Path, fmt: str):
         if id(t) in removed_ids:
             continue
         m = re.match(r"^\d+\s+-(.*)$", p.name)
-        suffix = m.group(1) if m else f" - {t.get('primary_artist')} - {t.get('title')}.{fmt}"
+        suffix = m.group(1) if m else f" - {t.get('primary_artist')} - {t.get('title')}.{audio_ext(fmt)}"
         want = dest / f"{int(t['position']):0{digits}d} -{suffix}"
         if p != want:
             renames.append((p, want))
     temps = []
     for idx, (src, want) in enumerate(renames):
-        tmp = dest / f".spotify-save-renumber-{idx}.{fmt}"
+        tmp = dest / f".spotify-save-renumber-{idx}.{audio_ext(fmt)}"
         src.rename(tmp)
         temps.append((tmp, want))
     for tmp, want in temps:
@@ -3529,16 +3544,18 @@ def _vorbis_comments(path: Path) -> dict:
     return out
 
 
-def _convert_dest_flacs_to_m4a(meta: dict, dest: Path, workdir: Path) -> list:
-    """Convert position-prefixed FLACs left in `dest` (YouTube fallback output) to .m4a.
+def _convert_flacs_to_m4a(meta: dict, src_dir: Path, dest: Path, workdir: Path) -> list:
+    """Convert position-prefixed FLACs in `src_dir` (YouTube fallback output) to .m4a in `dest`.
 
-    Used by --format aac after the opt-in lossy fallback. Each FLAC is removed
-    only after its .m4a passed codec and duration checks. Returns the list of
-    positions that could not be converted (their FLAC is kept).
+    Used by --format aac after the opt-in lossy fallback; `src_dir` is a
+    scratch directory, so no FLAC is ever written to the archive. Each source
+    FLAC is removed only after its .m4a passed codec and duration checks.
+    Returns the list of positions that could not be converted; those FLACs are
+    copied to `workdir/failed_flac` (the scratch dir is removed by the caller).
     """
     flacs = []
-    for p in sorted(dest.glob("*.flac")):
-        m = re.match(r"^(d+)s+-", p.name)
+    for p in sorted(src_dir.glob("*.flac")):
+        m = re.match(r"^(\d+)\s+-", p.name)
         if m and p.is_file():
             flacs.append((int(m.group(1)), p))
     if not flacs:
@@ -3557,6 +3574,7 @@ def _convert_dest_flacs_to_m4a(meta: dict, dest: Path, workdir: Path) -> list:
         flush=True,
     )
     failed = []
+    converted = 0
     for pos, flac_path in flacs:
         track = tracks_by_pos.get(pos) or {}
         target = dest / (flac_path.stem + ".m4a")
@@ -3566,6 +3584,9 @@ def _convert_dest_flacs_to_m4a(meta: dict, dest: Path, workdir: Path) -> list:
         # Keep what spotdl wrote into the FLAC (YouTube source URL in comment).
         for key in ("comment", "title", "album", "genre", "date", "copyright", "composer", "lyrics"):
             vals = comments.get(key)
+            if key == "comment" and not (vals and vals[0]):
+                # ffmpeg's FLAC muxer stores -metadata comment= as DESCRIPTION.
+                vals = comments.get("description")
             if vals and vals[0]:
                 tag_track[key] = vals[0]
         if comments.get("artist") and not tag_track.get("artists"):
@@ -3577,8 +3598,15 @@ def _convert_dest_flacs_to_m4a(meta: dict, dest: Path, workdir: Path) -> list:
             _flac_to_m4a(flac_path, tmp, tag_track, cover)
         except Exception as exc:
             failed.append(pos)
+            keep_dir = workdir / "failed_flac"
+            try:
+                keep_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(flac_path, keep_dir / flac_path.name)
+                kept = f"FLAC kept in {keep_dir / flac_path.name}"
+            except OSError:
+                kept = "FLAC could not be kept"
             print(
-                f"    pos {pos}: FLAC → M4A conversion failed ({exc}); keeping the FLAC",
+                f"    pos {pos}: FLAC → M4A conversion failed ({exc}); {kept}",
                 flush=True,
             )
             try:
@@ -3587,6 +3615,7 @@ def _convert_dest_flacs_to_m4a(meta: dict, dest: Path, workdir: Path) -> list:
                 pass
             continue
         os.replace(tmp, target)
+        converted += 1
         try:
             flac_path.unlink()
         except OSError as exc:
@@ -3595,6 +3624,11 @@ def _convert_dest_flacs_to_m4a(meta: dict, dest: Path, workdir: Path) -> list:
                 f"{flac_path.name}: {exc}",
                 flush=True,
             )
+    if converted:
+        print(
+            f"  Converted {converted} FLAC file(s) to AAC {AAC_BITRATE} .m4a",
+            flush=True,
+        )
     return failed
 
 
@@ -4026,9 +4060,11 @@ def _download_all_flacora(
     # Opt-in fallback: tracks no lossless provider could deliver -> YouTube
     # Music via spotdl (lossy-sourced, re-encoded to FLAC). Disabled by
     # default so lossless archives are never silently degraded to lossy audio.
-    # The fallback always writes FLAC first; --format aac converts those FLACs
-    # to AAC .m4a right after the fallback section below.
+    # spotdl always writes FLAC first. For --format aac it writes into a
+    # scratch directory (fallback_dir) and those FLACs are converted to AAC
+    # .m4a in dest below, so no FLAC ever lands in (or touches) an aac archive.
     # ------------------------------------------------------------------
+    fallback_dir = dest if fmt == "flac" else (workdir / "fallback_flac")
     missing = get_missing(meta, dest, fmt)
     if missing and retries and not allow_lossy_fallback:
         print(
@@ -4045,10 +4081,24 @@ def _download_all_flacora(
             flush=True,
         )
         sub = [by_song[int(t["position"])] for t in missing if int(t["position"]) in by_song]
+        if fallback_dir != dest:
+            shutil.rmtree(fallback_dir, ignore_errors=True)
+            fallback_dir.mkdir(parents=True, exist_ok=True)
+
+        def _fallback_missing():
+            # Tracks with neither an archive file in dest nor a fallback FLAC.
+            # (In flac mode fallback_dir is dest, so this is get_missing(dest).)
+            have_fallback = saved_positions(fallback_dir, "flac")
+            return [
+                t
+                for t in get_missing(meta, dest, fmt)
+                if int(t["position"]) not in have_fallback
+            ]
+
         if sub:
             rc, log_file = run_spotdl(
                 sub,
-                dest,
+                fallback_dir,
                 workdir,
                 "fallback_ytm",
                 max(1, min(2, threads)),
@@ -4058,10 +4108,21 @@ def _download_all_flacora(
             )
             if log_file:
                 print(f"  fallback pass log: {log_file}", flush=True)
-            missing = _progress(meta, dest, "YouTube Music fallback", "flac")
+            if fmt == "flac":
+                missing = _progress(meta, dest, "YouTube Music fallback", "flac")
+            else:
+                missing = _fallback_missing()
+                sub_pos = {int(s["list_position"]) for s in sub}
+                got = sum(1 for t in missing if int(t["position"]) in sub_pos)
+                print(
+                    f"  YouTube Music fallback: {len(sub) - got}/{len(sub)} FLAC "
+                    f"downloaded (converted to AAC {AAC_BITRATE} .m4a below); missing "
+                    f"positions {[int(t['position']) for t in missing]}",
+                    flush=True,
+                )
 
         # Direct YTM matching for anything still missing (same logic as Opus path)
-        missing = get_missing(meta, dest, "flac")
+        missing = _fallback_missing()
         if missing:
             print(
                 f"  Direct YouTube Music matching for {len(missing)} remaining track(s) ...",
@@ -4108,7 +4169,7 @@ def _download_all_flacora(
                     for attempt in range(1, 6):
                         rc, log_file = run_spotdl(
                             [song],
-                            dest,
+                            fallback_dir,
                             workdir,
                             f"fallback_direct_{pos:03d}_{attempt}",
                             1,
@@ -4116,7 +4177,7 @@ def _download_all_flacora(
                             single_archive=single,
                             fmt="flac",
                         )
-                        if pos in saved_positions(dest, "flac"):
+                        if pos in saved_positions(fallback_dir, "flac"):
                             print(f"    pos {pos}: downloaded on attempt {attempt}", flush=True)
                             ok = True
                             break
@@ -4129,9 +4190,12 @@ def _download_all_flacora(
                         print(f"    pos {pos}: FAILED after 5 attempts", flush=True)
 
     if fmt == "aac":
-        # Fallback output is FLAC on disk; turn it into .m4a and drop the FLAC.
-        _convert_dest_flacs_to_m4a(meta, dest, workdir)
-        missing = _progress(meta, dest, "lossless fallback converted to AAC", fmt)
+        # Fallback output is FLAC in the scratch dir; turn it into .m4a in dest
+        # and drop the scratch FLAC only after the .m4a passed verification.
+        if _convert_flacs_to_m4a(meta, fallback_dir, dest, workdir):
+            _progress(meta, dest, "lossless fallback converted to AAC", fmt)
+        if fallback_dir != dest:
+            shutil.rmtree(fallback_dir, ignore_errors=True)
 
     return get_missing(meta, dest, fmt)
 
@@ -4320,7 +4384,9 @@ def download_all(
     allow_lossy_fallback: bool = False,
 ):
     dest.mkdir(parents=True, exist_ok=True)
-    if fmt == "flac":
+    if fmt in ("flac", "aac"):
+        # aac uses the same true-lossless Flacora pipeline and transcodes each
+        # downloaded FLAC to AAC (AAC_BITRATE) in an .m4a container.
         return _download_all_flacora(
             meta,
             songs,
@@ -4330,6 +4396,7 @@ def download_all(
             verbose,
             retries,
             allow_lossy_fallback=allow_lossy_fallback,
+            fmt=fmt,
         )
     single = meta.get("kind") == "track"
     by_pos = {int(s["list_position"]): s for s in songs}
@@ -4508,7 +4575,7 @@ def normalize_position_filenames(dest: Path, digits: int, fmt: str = "flac"):
     """Rename position-prefixed files to a consistent zero-padded width."""
     if not dest.exists():
         return
-    for p in sorted(dest.glob(f"*.{fmt}")):
+    for p in sorted(dest.glob(f"*.{audio_ext(fmt)}")):
         m = re.match(r"^(\d+)\s+-(.*)$", p.name)
         if not m:
             continue
@@ -4713,7 +4780,7 @@ def _write_audio_metadata(path: Path, track: dict, fmt: str, cover_data: bytes |
         elif old_pictures:
             audio.tags["metadata_block_picture"] = old_pictures
         audio.save()
-    elif fmt in ("m4a", "mp4"):
+    elif fmt in ("aac", "m4a", "mp4"):
         audio = MP4(str(path))
         old = audio.tags
         old_encoder = list(old.get("©too") or []) if old else []
@@ -4837,7 +4904,7 @@ def _backfill_missing_audio_metadata(
     with no tags or cover. Repair those files from the archive metadata.
     """
     files_by_pos = {}
-    for p in sorted(dest.glob(f"*.{fmt}")):
+    for p in sorted(dest.glob(f"*.{audio_ext(fmt)}")):
         m = re.match(r"^(\d+)\s+-", p.name)
         if m:
             files_by_pos[int(m.group(1))] = p
@@ -4851,7 +4918,7 @@ def _backfill_missing_audio_metadata(
         try:
             if fmt == "opus":
                 audio = OggOpus(str(p))
-            elif fmt in ("m4a", "mp4"):
+            elif fmt in ("aac", "m4a", "mp4"):
                 audio = MP4(str(p))
             else:
                 audio = FLAC(str(p))
@@ -4929,7 +4996,7 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
     playlist_cover_url = cover_sources_urls[0].get("url", "") if cover_sources_urls else ""
     cover_source_label = meta.get("cover_source") or ""
 
-    audio_files = sorted(dest.glob(f"*.{fmt}"))
+    audio_files = sorted(dest.glob(f"*.{audio_ext(fmt)}"))
     files_by_pos = {}
     for p in audio_files:
         m = re.match(r"^(\d+)\s+-", p.name)
@@ -5232,7 +5299,7 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
             "source_providers": dict(provider_counts),
             "all_true_lossless": False,
         }
-    elif fmt == "m4a":
+    elif fmt == "aac":
         m4a_parts = []
         if provider_counts.get("tidal"):
             m4a_parts.append(
@@ -5258,11 +5325,11 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
         if m4a_orig_true_lossless:
             m4a_source += " — true lossless FLAC downloaded via Flacora"
         m4a_source += (
-            "; converted from FLAC to AAC in an MP4/M4A container with flac2m4a.sh "
-            "(ffmpeg AAC encoder, 256 kbps target bitrate)"
+            "; converted from FLAC to AAC in an MP4/M4A container by spotify-save "
+            f"(ffmpeg AAC encoder, {AAC_BITRATE} target bitrate)"
         )
         audio_block = {
-            "output_format": "M4A",
+            "output_format": "AAC (M4A)",
             "codec": "AAC",
             "container": "MP4",
             "sample_rate_hz": sample_rates.most_common(1)[0][0] if sample_rates else None,
@@ -5273,12 +5340,14 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
             ),
             "source": m4a_source,
             "note": (
-                "The files in this archive are no longer FLAC: they were converted from "
-                "the original FLAC downloads to AAC at the 256 kbps target bitrate in an "
-                "MP4/M4A container with flac2m4a.sh (ffmpeg), and the FLAC files were "
-                "removed after verification. M4A carries decoded 16-bit AAC frames, so "
-                "bits_per_sample is null; sample rates and channels are preserved from "
-                "the original FLACs. This is a lossy transcode of the original downloads."
+                "The files in this archive are not FLAC: every track was downloaded as "
+                "FLAC and transcoded to AAC at the 256 kbps target bitrate in an "
+                "MP4/M4A container by spotify-save (--format aac, ffmpeg AAC encoder); "
+                "each AAC file was verified (codec and duration) before its FLAC was "
+                "removed. M4A carries decoded AAC frames, so bits_per_sample is null; "
+                "sample rates above 48 kHz are resampled to 48 kHz and channels above "
+                "stereo are downmixed to stereo. This is a lossy transcode of the "
+                "original downloads."
             ),
             "source_providers": dict(provider_counts),
             "all_true_lossless": False,
@@ -5286,8 +5355,9 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
                 "from": "FLAC",
                 "to": "AAC",
                 "container": "M4A",
-                "bitrate": "256k",
-                "tool": "flac2m4a.sh (ffmpeg AAC encoder)",
+                "bitrate": AAC_BITRATE,
+                "sample_rate_cap_hz": AAC_SAMPLE_RATE_CAP,
+                "tool": "spotify-save (ffmpeg AAC encoder)",
             },
         }
     else:
@@ -5360,7 +5430,7 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
             "source_providers": dict(provider_counts),
             "all_true_lossless": all_true_lossless,
         }
-    if fmt in ("flac", "m4a"):
+    if fmt in ("flac", "aac"):
         present_providers = [
             key
             for key in ("tidal", "deezer", "youtube", "other", "unknown")
@@ -5373,7 +5443,7 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
             )
         else:
             source_url_label = "source URL"
-        if fmt == "m4a":
+        if fmt == "aac":
             orig_desc = (
                 "original true lossless FLAC downloads"
                 if m4a_orig_true_lossless
@@ -5381,9 +5451,9 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
             )
             audio_source_desc = (
                 f"Flacora lossless extensions ({m4a_source_summary}): {orig_desc}; "
-                "files converted to AAC 256 kbps M4A with flac2m4a.sh and metadata "
-                "embedded as standard + freeform MP4/iTunes atoms (source URL embedded "
-                "in comment tag)"
+                f"files transcoded to AAC {AAC_BITRATE} .m4a by spotify-save (ffmpeg) "
+                "with metadata embedded as standard + freeform MP4/iTunes atoms "
+                "(source URL embedded in comment tag)"
             )
         elif all_true_lossless:
             audio_source_desc = (
@@ -5703,7 +5773,7 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
 - Opus stores the source stream directly, so there is no second-generation lossy encode and files are ~6–7× smaller than FLAC. The underlying YouTube Music stream itself remains lossy (~130–160 kbps).
 - Higher-quality authenticated streams — YouTube Premium Opus (~981 kbps) or Spotify Premium 256 kbps AAC — require account cookies, which were not available.
 """
-    elif fmt == "m4a":
+    elif fmt == "aac":
         avg_kbps = round(total_bytes * 8 / total_dur / 1000, 1) if total_dur else None
         avg_kbps_txt = f"{avg_kbps:g} kbps" if avg_kbps else "n/a"
         if m4a_orig_true_lossless:
@@ -5713,9 +5783,9 @@ def export_archive(meta: dict, dest: Path, workdir: Path):
         audio_section = f"""## Audio format & quality
 
 - Files are **MP4 / M4A** containing **AAC LC** audio (lossy transcode, {ch_desc}); sample rates: {sr_desc}.
-- Current encode: AAC stream at the 256 kbps target bitrate (`flac2m4a.sh` / ffmpeg); observed average file bitrate including embedded artwork: {avg_kbps_txt}.
-- Original source: {m4a_source_summary} — {orig_desc}. Converted from FLAC to M4A with `flac2m4a.sh`; each FLAC was removed only after its M4A passed codec/duration verification.
-- This is a lossy transcode of the original lossless downloads. M4A/AAC has no meaningful bit depth (`bits_per_sample` is null in `{stem}.json`); sample rates and channel counts are preserved from the original FLACs.
+- Current encode: AAC stream at the {AAC_BITRATE} target bitrate (ffmpeg AAC encoder, run by spotify-save `--format aac`); observed average file bitrate including embedded artwork: {avg_kbps_txt}.
+- Original source: {m4a_source_summary} — {orig_desc}. spotify-save downloaded the FLAC, transcoded it to M4A/AAC, and removed each FLAC only after its M4A passed codec/duration verification.
+- This is a lossy transcode of the original downloads. M4A/AAC has no meaningful bit depth (`bits_per_sample` is null in `{stem}.json`); sample rates above {AAC_SAMPLE_RATE_CAP // 1000} kHz are resampled to {AAC_SAMPLE_RATE_CAP // 1000} kHz and channels above stereo are downmixed to stereo.
 """
     else:
         if all_true_lossless:
@@ -5856,7 +5926,7 @@ Saved from Spotify playlist **{meta['name']}** (owner: {meta.get('owner')}).
 
 | File | Description |
 | --- | --- |
-| `{'N' * digits} - Artist - Title.{fmt}` | {saved_count} {fmt_label} tracks. `{'N' * digits}` is the 1-based playlist position, zero-padded to {digits} digits (matches Spotify order{gap_note}). |
+| `{'N' * digits} - Artist - Title.{audio_ext(fmt)}` | {saved_count} {fmt_label} tracks. `{'N' * digits}` is the 1-based playlist position, zero-padded to {digits} digits (matches Spotify order{gap_note}). |
 | `cover.jpg` | Official Spotify playlist cover ({cover_w}×{cover_h}; highest resolution served by Spotify for this playlist). |
 | `playlist.json` | Full structured metadata: playlist + every track (Spotify, Deezer and iTunes enrichment, embedded tags, file hashes, {source_url_label}, cover details). |
 | `playlist.csv` | Flat spreadsheet version of the track metadata (one row per playlist item). |
@@ -5922,7 +5992,7 @@ Saved from Spotify album **{album_title}** by {album_credit}.
 
 | File | Description |
 | --- | --- |
-| `NN - Artist - Title.{fmt}` | {saved_count} {fmt_label} tracks. `NN` is the 1-based album position, zero-padded to {digits} digits (matches Spotify disc/track order). |
+| `NN - Artist - Title.{audio_ext(fmt)}` | {saved_count} {fmt_label} tracks. `NN` is the 1-based album position, zero-padded to {digits} digits (matches Spotify disc/track order). |
 | `cover.jpg` | {cover_line} |
 | `album.json` | Full structured metadata: album + every track (Spotify, Deezer and iTunes enrichment, embedded tags, file hashes, {source_url_label}, cover details). |
 | `album.csv` | Flat spreadsheet version of the track metadata (one row per album track). |
@@ -6041,7 +6111,7 @@ Saved from Spotify artist **{meta['name']}**.
 
 | File | Description |
 | --- | --- |
-| `{'N' * digits} - Artist - Title.{fmt}` | {saved_count} {fmt_label} tracks. `{'N' * digits}` is the 1-based position in chronological discography order (oldest release first, then disc/track order), zero-padded to {digits} digits. |
+| `{'N' * digits} - Artist - Title.{audio_ext(fmt)}` | {saved_count} {fmt_label} tracks. `{'N' * digits}` is the 1-based position in chronological discography order (oldest release first, then disc/track order), zero-padded to {digits} digits. |
 | `cover.jpg` | {cover_line} |
 | `artist.json` | Full structured metadata: artist profile, biography, external links and discography release list, plus every track (Spotify, Deezer and iTunes enrichment, embedded tags, file hashes, {source_url_label}, cover details). |
 | `artist.csv` | Flat spreadsheet version of the track metadata (one row per artist discography track). |
@@ -6060,7 +6130,7 @@ Saved from Spotify artist **{meta['name']}**.
         artists_txt = ", ".join(t0.get("artists") or [])
         art_file = next(
             (e["file"]["filename"] for e in tracks_out if e.get("file")),
-            f"01 - Artist - Title.{fmt}",
+            f"01 - Artist - Title.{audio_ext(fmt)}",
         )
         cover_line = (
             f"Track artwork ({cover_source_desc}; {cover_w}×{cover_h}; highest resolution available)."
@@ -6166,7 +6236,7 @@ def choose_dest(root: Path, name: str, kind: str, sid: str) -> Path:
     return root / f"{base} [{sid[:8]}]"
 
 
-ESTIMATE_KBPS = {"opus": 150, "flac": 970, "m4a": 256}  # empirical/typical bitrates
+ESTIMATE_KBPS = {"opus": 150, "flac": 970, "aac": 256}  # empirical/typical bitrates
 
 
 def format_hms(seconds: float) -> str:
@@ -6174,6 +6244,14 @@ def format_hms(seconds: float) -> str:
     h, rem = divmod(total, 3600)
     m, sec = divmod(rem, 60)
     return f"{h}:{m:02d}:{sec:02d}"
+
+
+def format_size(nbytes: float) -> str:
+    """Human-readable size: MiB below 0.10 GiB (a single track is ~5 MiB), GiB above."""
+    gib = float(nbytes) / (1024 ** 3)
+    if gib >= 0.1:
+        return f"{gib:.2f} GiB"
+    return f"{float(nbytes) / (1024 ** 2):.1f} MiB"
 
 
 def estimate_download(tracks, fmt: str = "flac"):
@@ -6243,8 +6321,9 @@ def process_url(url: str, dest_root: Path, args):
         est_tracks = [t for t in meta["tracks"] if not t.get("skip")]
         est_sec, est_bytes = estimate_download(est_tracks, fmt)
         print(
-            f"  Estimated download size: ~{est_bytes / (1024 ** 3):.2f} GiB "
-            f"({len(est_tracks)} track(s), {format_hms(est_sec)} audio; approximate {fmt_label} estimate)",
+            f"  Estimated download size: ~{format_size(est_bytes)} "
+            f"({len(est_tracks)} track(s), {format_hms(est_sec)} audio; approximate "
+            f"{fmt_label} audio estimate, artwork excluded)",
             flush=True,
         )
         print(f"  Metadata-only run: stopping before download (work dir: {workdir})", flush=True)
@@ -6271,8 +6350,9 @@ def process_url(url: str, dest_root: Path, args):
     est_sec, est_bytes = estimate_download(missing_preview, fmt)
     if missing_preview:
         print(
-            f"  Estimated download size: ~{est_bytes / (1024 ** 3):.2f} GiB "
-            f"({len(missing_preview)} track(s) to download, {format_hms(est_sec)} audio; approximate {fmt_label} estimate)",
+            f"  Estimated download size: ~{format_size(est_bytes)} "
+            f"({len(missing_preview)} track(s) to download, {format_hms(est_sec)} audio; approximate "
+            f"{fmt_label} audio estimate, artwork excluded)",
             flush=True,
         )
         if not getattr(args, "yes", False):
@@ -6288,7 +6368,7 @@ def process_url(url: str, dest_root: Path, args):
                 print("  Download cancelled; nothing downloaded.", flush=True)
                 return True
     else:
-        print("  Estimated download size: 0.00 GiB (all tracks already present)", flush=True)
+        print("  Estimated download size: 0 MiB (all tracks already present)", flush=True)
 
     dest.mkdir(parents=True, exist_ok=True)
     marker = dest / ".spotify-save.json"
@@ -6349,12 +6429,23 @@ def process_url(url: str, dest_root: Path, args):
     return not missing
 
 
+def _format_arg(value: str) -> str:
+    """argparse type for --format: accepts flac, opus, aac and the alias m4a."""
+    fmt = canonical_format(value)
+    if not fmt:
+        raise argparse.ArgumentTypeError(
+            f"invalid format {value!r} (choose from flac, aac, opus)"
+        )
+    return fmt
+
+
 def build_arg_parser():
     ap = argparse.ArgumentParser(
         prog="spotify-save",
         description=(
             "Save Spotify playlists, albums, artists or single tracks as tagged FLAC "
-            "(default, true lossless Tidal/Deezer via Flacora) or Opus archives with full metadata and cover art."
+            "(default, true lossless Tidal/Deezer via Flacora), AAC .m4a (lossless FLAC "
+            "transcoded to AAC 256 kbps) or Opus archives with full metadata and cover art."
         ),
         epilog=(
             "Existing files are skipped, so re-running a URL resumes an interrupted job. "
@@ -6388,13 +6479,15 @@ def build_arg_parser():
     ap.add_argument(
         "--format",
         dest="format",
-        choices=list(AUDIO_FORMATS),
+        type=_format_arg,
         default=None,
         metavar="FMT",
         help=(
-            "Audio format: flac (default; true lossless Tidal/Deezer via Flacora) "
-            "or opus (legacy spotdl/yt-dlp YouTube Music). Existing files of the "
-            "selected format are skipped on resume"
+            "Audio format: flac (default; true lossless Tidal/Deezer via Flacora), "
+            "aac (alias m4a; downloads the same true lossless FLAC and transcodes it "
+            "to AAC 256 kbps in .m4a, then removes the FLAC) or opus (legacy "
+            "spotdl/yt-dlp YouTube Music). Existing files of the selected format "
+            "are skipped on resume"
         ),
     )
     ap.add_argument(
@@ -6430,8 +6523,9 @@ def build_arg_parser():
         "--allow-youtube-fallback",
         action="store_true",
         help=(
-            "In FLAC mode, allow tracks no lossless provider can deliver to fall "
-            "back to YouTube Music via spotdl (lossy-sourced FLAC; not true lossless)"
+            "In flac and aac modes, allow tracks no lossless provider can deliver to "
+            "fall back to YouTube Music via spotdl (lossy-sourced FLAC, converted to "
+            "AAC in aac mode; not true lossless)"
         ),
     )
     ap.add_argument(
@@ -6442,7 +6536,7 @@ def build_arg_parser():
     )
     ap.add_argument(
         "--server", action="store_true",
-        help="Start a LAN web page to save Spotify links from another device (FLAC/Opus selectable)",
+        help="Start a LAN web page to save Spotify links from another device (FLAC/AAC/Opus selectable)",
     )
     ap.add_argument("--host", default=None, help="Server bind address (default: 0.0.0.0 with --server)")
     ap.add_argument("--port", type=int, default=8765, help="Server port (default: 8765)")
@@ -6505,6 +6599,7 @@ def main():
         def format_select_html(selected: str) -> str:
             labels = {
                 "flac": "FLAC · Tidal/Deezer lossless (highest quality)",
+                "aac": "AAC 256 kbps · .m4a (lossless FLAC transcoded, smaller)",
                 "opus": "Opus · YouTube Music (legacy, smaller)",
             }
             options = []
@@ -6520,8 +6615,9 @@ def main():
                 + "".join(options)
                 + "</select>"
                 "<p class='hint'>FLAC downloads true lossless Tidal/Deezer audio via "
-                "Flacora at the highest available quality. Opus uses the legacy YouTube "
-                "Music path and is much smaller.</p>"
+                "Flacora at the highest available quality. AAC downloads the same "
+                "lossless FLAC and transcodes it to AAC 256 kbps .m4a (about a quarter "
+                "of the size). Opus uses the legacy YouTube Music path.</p>"
             )
 
         def save_page_html(selected_fmt: str, extra: str = "") -> str:
@@ -6609,8 +6705,11 @@ def main():
                             return
                         file_path = audio
                         filename = audio.name
-                        if filename.lower().endswith(".flac"):
+                        low_name = filename.lower()
+                        if low_name.endswith(".flac"):
                             ctype = "audio/flac"
+                        elif low_name.endswith(".m4a"):
+                            ctype = "audio/mp4"
                         else:
                             ctype = mimetypes.guess_type(filename)[0] or "application/octet-stream"
                     else:
@@ -6625,7 +6724,7 @@ def main():
                         audio_files = [
                             p
                             for p in dest.rglob("*")
-                            if p.is_file() and p.suffix.lower() in (".flac", ".opus")
+                            if p.is_file() and p.suffix.lower() in (".flac", ".opus", ".m4a")
                         ]
                         if not audio_files:
                             body = b"<p>No audio files were saved.</p><p><a href='/'>Back</a></p>"
@@ -6724,7 +6823,7 @@ def main():
                             dest = choose_dest(dest_root, name, kind, sid)
                         audio = None
                         if dest and kind == "track":
-                            files = sorted(dest.glob(f"*.{fmt}"))
+                            files = sorted(dest.glob(f"*.{audio_ext(fmt)}"))
                             if files:
                                 audio = files[0]
                         if kind == "track" and audio is None:
@@ -6776,7 +6875,7 @@ def main():
         print(f"Spotify Save server listening on http://{host}:{args.port}", flush=True)
         print(
             f"Default audio format: {FORMAT_LABEL[server_default_fmt]} — "
-            "each link can choose FLAC or Opus in the web page.",
+            "each link can choose FLAC, AAC or Opus in the web page.",
             flush=True,
         )
         print("Server saves go to /tmp; download confirmation is disabled.", flush=True)
