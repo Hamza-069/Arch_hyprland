@@ -23,6 +23,7 @@
 #                 (default: ~/.local/share/ocr-venv/bin/python)
 #   OCR_LANG      default recognition language (default: en)
 #   OCR_TIMEOUT   seconds per OCR run (default: 120)
+#   OCR_THREADS   ONNX/OpenBLAS threads (default: number of CPUs)
 #   KEEP_CAPTURES true to always keep captures
 #
 # Setup (once):
@@ -43,6 +44,7 @@ WORKDIR="" PYTHON="" RESULT_TEXT=""
 KEEP="${KEEP_CAPTURES:-false}"
 LANG_OCR="${OCR_LANG:-en}"
 OCR_TIMEOUT="${OCR_TIMEOUT:-120}"
+OCR_THREADS="${OCR_THREADS:-$(nproc 2>/dev/null || echo 4)}"
 DO_SETUP=false
 
 # ── Small helpers ───────────────────────────────────────────────────────────
@@ -129,6 +131,15 @@ setup_python() {
   notify "Setting up OCR (one-time)" "Installing RapidOCR into $VENV_DIR…"
   mkdir -p "$(dirname "$VENV_DIR")"
 
+  # Reuse a working venv if present; otherwise rebuild it cleanly so
+  # --setup is idempotent and a broken venv doesn't block retries.
+  if [[ -x "$DEFAULT_PY" ]] && "$DEFAULT_PY" -c 'import rapidocr, onnxruntime' >/dev/null 2>&1; then
+    notify "OCR already set up" "$VENV_DIR"
+    rm -f "$log"
+    exit 0
+  fi
+  rm -rf "$VENV_DIR" 2>/dev/null || true
+
   if has uv; then
     if ! uv venv --python 3.12 "$VENV_DIR" >"$log" 2>&1 ||
       ! uv pip install --python "$DEFAULT_PY" rapidocr onnxruntime >>"$log" 2>&1; then
@@ -178,6 +189,13 @@ run_ocr() { # run_ocr <image>
   local -a cmd=("$PYTHON" -)
 
   if has timeout; then cmd=(timeout "$OCR_TIMEOUT" "${cmd[@]}"); fi
+
+  # Pin CPU thread counts so ONNX Runtime / OpenBLAS don't oversubscribe
+  # on multi-core machines (helps consistent latency, not accuracy).
+  export OMP_NUM_THREADS="$OCR_THREADS"
+  export ONNXRUNTIME_NUM_THREADS="$OCR_THREADS"
+  export OPENBLAS_NUM_THREADS="$OCR_THREADS"
+  export MKL_NUM_THREADS="$OCR_THREADS"
 
   local start_ns
   start_ns=$(date +%s%N)
