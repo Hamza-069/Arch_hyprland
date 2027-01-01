@@ -40,7 +40,7 @@ hl.config({
 			size = 8,
 			passes = 3,
 			noise = 0.02,
-			brightness = 1.0, -- 0.8 was darkening the backdrop
+			brightness = 0.7,
 			contrast = 1.0, -- default 0.89 flattens it slightly
 			vibrancy = 0.25, -- richer frosted-glass color
 			vibrancy_darkness = 0.25,
